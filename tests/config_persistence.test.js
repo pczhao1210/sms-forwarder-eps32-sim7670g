@@ -22,6 +22,18 @@ const char* CONFIG_PATH = "/config.json";
 const char* CONFIG_TMP_PATH = "/config.tmp";
 const char* CONFIG_BACKUP_PATH = "/config.bak";
 const char* CONFIG_CORRUPT_PATH = "/config.corrupt";
+struct esp_partition_t { size_t size; } flash{2500};
+std::vector<uint8_t> partitionBytes(flash.size, 0xff);
+bool flashReadable = true;
+constexpr int ESP_PARTITION_TYPE_DATA = 1, ESP_PARTITION_SUBTYPE_DATA_SPIFFS = 2, ESP_OK = 0;
+const esp_partition_t* esp_partition_find_first(int, int, const char*) { return &flash; }
+int esp_partition_read(const esp_partition_t*, size_t offset, void* dest, size_t count) {
+  if (!flashReadable) return -1;
+  assert(offset + count <= flash.size);
+  memcpy(dest, partitionBytes.data() + offset, count);
+  return ESP_OK;
+}
+${extractFunction(source, 'static bool isSpiffsPartitionErased()')}
 ${extractFunction(source, 'static bool configSectionExists(')}
 template <typename T>
 ${extractFunction(source, 'static void assignIfPresent(')}
@@ -36,7 +48,21 @@ ${extractFunction(source, 'void setDefaultConfig()')}
 ${extractFunction(source, 'bool saveConfig()')}
 ${extractFunction(source, 'void loadConfig()')}
 ${extractFunction(source, 'String exportConfigAsJson(')}
+bool initBootstrapCredentials() { return true; }
+void printBootstrapAccess() {}
+${extractFunction(source, 'bool initConfig()')}
 int main() {
+  spiffsInitialized = false;
+  SPIFFS.mountable = false;
+  partitionBytes.back() = 0;
+  assert(!initConfig() && SPIFFS.mountAttempts == std::vector<bool>{false});
+  partitionBytes.back() = 0xff;
+  flashReadable = false;
+  SPIFFS.mountAttempts.clear();
+  assert(!initConfig() && SPIFFS.mountAttempts == std::vector<bool>{false});
+  flashReadable = true;
+  SPIFFS.mountAttempts.clear();
+  assert(initConfig() && (SPIFFS.mountAttempts == std::vector<bool>{false, true}));
   for (int failure = 0; failure < 4; failure++) {
     SPIFFS.files.clear();
     FakeFS::writeRemaining = std::numeric_limits<size_t>::max();
@@ -118,6 +144,19 @@ int main() {
     assert(doc["tls"]["handshakeTimeoutSeconds"].as<int>() == seconds);
   }
   const std::string validSaved = *SPIFFS.files.at(CONFIG_PATH);
+  // Find the boundary for this target's ArduinoJson slot size.
+  for (int length = 11000; length <= 17000; length += 128) {
+    config.smsFilter.whitelist = String(length, '1');
+    const auto previous = *SPIFFS.files.at(CONFIG_PATH);
+    if (!saveConfig()) {
+      assert(*SPIFFS.files.at(CONFIG_PATH) == previous);
+      break;
+    }
+    loadConfig();
+    assert(config.smsFilter.whitelist == String(length, '1') && config.tls.handshakeTimeoutSeconds == 60);
+  }
+  SPIFFS.files[CONFIG_PATH] = std::make_shared<std::string>(validSaved);
+  loadConfig();
   config.tls.handshakeTimeoutSeconds = 0;
   assert(!saveConfig() && *SPIFFS.files.at(CONFIG_PATH) == validSaved);
   config.tls.handshakeTimeoutSeconds = 60;

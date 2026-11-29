@@ -19,8 +19,13 @@ struct String : std::string {
   template <typename Value, std::enable_if_t<std::is_integral_v<Value>, int> = 0>
   String(Value value) : std::string(std::to_string(value)) {}
   bool isEmpty() const { return empty(); }
+  bool concat(const String& value) { append(value); return true; }
   char charAt(size_t index) const { return at(index); }
   bool startsWith(const char* prefix) const { return compare(0, strlen(prefix), prefix) == 0; }
+  bool endsWith(const char* suffix) const {
+    size_t n = strlen(suffix);
+    return n <= size() && compare(size() - n, n, suffix) == 0;
+  }
   bool equals(const char* other) const { return *this == other; }
   bool equalsIgnoreCase(const String& other) const {
     if (size() != other.size()) return false;
@@ -60,6 +65,8 @@ public:
 
 namespace FakeFS {
 inline size_t writeRemaining = std::numeric_limits<size_t>::max();
+inline size_t readRemaining = std::numeric_limits<size_t>::max();
+inline const std::string* readFailureFile = nullptr;
 inline bool failOpen = false;
 inline bool corruptOnFlush = false;
 inline std::string failRenameTo;
@@ -80,10 +87,21 @@ public:
     FakeFS::writeRemaining -= count;
     return count;
   }
-  int read() { return available() ? static_cast<uint8_t>((*contents_)[offset_++]) : -1; }
+  int read() {
+    if (!available()) return -1;
+    if (contents_.get() == FakeFS::readFailureFile) {
+      if (!FakeFS::readRemaining) return -1;
+      --FakeFS::readRemaining;
+    }
+    return static_cast<uint8_t>((*contents_)[offset_++]);
+  }
   size_t read(uint8_t* buffer, size_t length) {
     size_t count = 0;
-    while (count < length && available()) buffer[count++] = static_cast<uint8_t>(read());
+    while (count < length) {
+      int value = read();
+      if (value < 0) break;
+      buffer[count++] = static_cast<uint8_t>(value);
+    }
     return count;
   }
   size_t readBytes(char* buffer, size_t length) { return read(reinterpret_cast<uint8_t*>(buffer), length); }
@@ -97,6 +115,13 @@ private:
 };
 
 struct FakeSPIFFS {
+  bool mountable = true;
+  std::vector<bool> mountAttempts;
+  bool begin(bool formatOnFail) {
+    mountAttempts.push_back(formatOnFail);
+    return mountable || formatOnFail;
+  }
+  const char* mountpoint() const { return "/spiffs"; }
   std::map<std::string, std::shared_ptr<std::string>> files;
   bool exists(const char* name) const { return files.count(name) != 0; }
   bool remove(const char* name) { return files.erase(name) != 0; }

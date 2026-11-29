@@ -133,7 +133,7 @@ struct Config {
 
 extern Config config;
 
-void initConfig();
+bool initConfig();
 bool saveConfig();
 void loadConfig();
 void setDefaultConfig();

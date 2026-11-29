@@ -19,10 +19,10 @@ public:
     return written;
   }
 
-  bool finish(const char* path) {
+  bool finish(const char* path, size_t maxBytes = SIZE_MAX) {
     file_.flush();
     file_.close();
-    if (!complete_ || expected_ == 0) return false;
+    if (!complete_ || expected_ == 0 || expected_ > maxBytes) return false;
     File check = SPIFFS.open(path, "r");
     if (!check) return false;
     bool valid = check.size() == expected_;

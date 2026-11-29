@@ -12,18 +12,10 @@
 #include <map>
 #include <vector>
 #include <algorithm>
-#include <SPIFFS.h>
 #include <ctype.h>
 #include <string.h>
 
 // 数据结构定义
-struct LongSMSInfo {
-  int refNum;
-  int totalParts;
-  int currentPart;
-  bool valid;
-};
-
 struct LongSMSFragment {
   String content;
   std::vector<int> smsIndexes;
@@ -31,12 +23,6 @@ struct LongSMSFragment {
   int dcs;
   bool conflict = false;
   unsigned long timestamp;
-};
-
-struct TempSMSData {
-  String sender;
-  String rawContent;
-  int smsIndex;
 };
 
 // 结构体定义
@@ -61,11 +47,9 @@ struct CMTData {
 };
 
 // 前向声明
-String extractSender(const String& rawData);
-String extractSenderFromPDU(const String& pduData);
 String extractRawContent(const String& rawData);
-String extractContentFromPDU(const String& pduData);
-String decodeUnicodeContent(const String& hexStr);
+static String decodePduContent(const PDUInfo& info);
+static void handleReceivedPDU(const String& pduHex, int smsIndex, bool listEntry = false);
 String decode7Bit(const String& hexData, int length);
 String decode7BitWithOffset(const String& hexData, int septetCount, int skipBits);
 String decode8Bit(const String& hexData, int length);
@@ -77,39 +61,25 @@ void handleCMTPDU(const String& pduHex);
 void deleteSMS(int index);
 bool processSingleSMS(const String& sender, const String& content, int smsIndex);
 bool isLongSMS(const String& pduData);
-void handleLongSMSFragment(const String& sender, const String& rawContent, int smsIndex);
-LongSMSInfo parseLongSMSInfo(const String& pduData);
-void storeLongSMSFragment(const String& sender, const LongSMSInfo& info, const String& rawContent, int smsIndex);
-bool needMoreFragments(const String& sender, int refNum, int totalParts);
-void readMoreLongSMSFragments(int totalParts);
-void assembleAndProcessLongSMS(const String& sender, int refNum);
-void storeTempSMS(const String& sender, const String& rawContent, int smsIndex);
-void clearTempSMSStorage();
-void processBatchedSMS();
-TempSMSData parseTempSMSLine(const String& line);
+static void handleLongSMSFragment(const PDUInfo& info, int smsIndex, bool listEntry);
+static bool admitMultipartGroup(const String& sender, const std::map<int, LongSMSFragment>& fragments);
+void finishMultipartScan();
 void startCMGLRead();
 void processCMGLResponse(const String& response);
 void processSingleCMGLEntry(const String& entry);
-void processCompleteLongSMSGroup(const String& sender, int refNum, std::vector<TempSMSData>& fragments);
 String extractCMTSender(const String& cmtData);
 String extractCMTPDU(const String& cmtData);
 void handleCMTSMS(const String& cmtData);
 void cleanupLongSMSBuffers();
 static String normalizeSender(const String& sender);
 static bool isHexPayload(const String& data);
-static int countUtf8CjkLeadBytes(const String& text);
-static int countOccurrences(const String& text, const char* token);
-static int countGsmArtifactChars(const String& text);
-static int countUnicodeReplacementChars(const String& text);
-static int countVisibleUnicodeChars(const String& text);
-static int countNonAsciiUnicodeChars(const String& text);
-static bool shouldPreferUcs2(const String& sevenBitText, const String& ucs2Text);
 static int getAlphaAddressSeptetCount(int oaLenSemiOctets, int addrBytes);
 static void appendUtf8CodePoint(String& out, uint32_t codePoint);
 static uint32_t decodeWindows1252Byte(uint8_t byteValue);
 
 // 全局变量用于处理短信读取响应（已移动到sim7670g_manager.cpp）
 extern bool waitingForSMSRead;
+extern bool manualCMGRMode;
 extern int currentSMSIndex;
 extern String smsReadBuffer;
 
@@ -136,29 +106,7 @@ static const int NO_SIM_SMS_INDEX = -1;
 void handleRawSMSData(const String& rawData, int smsIndex) {
   LOGD("SMS_PARSE", "sms_parse_start", String(smsIndex).c_str(), String(rawData.length()).c_str());
   
-  String sender = extractSender(rawData);
-  String rawContent = extractRawContent(rawData);
-  
-  LOGD("SMS_PARSE", "sms_parse_sender_content", sender.c_str(), String(rawContent.length()).c_str());
-  
-  if (sender.isEmpty() || rawContent.isEmpty()) {
-    LOGW("SMS_PARSE", "sms_parse_empty",
-         sender.isEmpty() ? i18nGet("bool_yes") : i18nGet("bool_no"),
-         rawContent.isEmpty() ? i18nGet("bool_yes") : i18nGet("bool_no"));
-    return;
-  }
-  
-  // 直接处理短信（CMGL模式下会通过临时文件处理）
-  if (!parsePDU(rawContent).valid) {
-    requestSMSFullScan();
-    return;
-  }
-  if (isLongSMS(rawContent)) {
-    handleLongSMSFragment(sender, rawContent, smsIndex);
-  } else {
-    String content = decodeUnicodeContent(rawContent);
-    processSingleSMS(sender, content, smsIndex);
-  }
+  handleReceivedPDU(extractRawContent(rawData), smsIndex);
 }
 
 // 判断是否为长短信
@@ -168,46 +116,12 @@ bool isLongSMS(const String& pduData) {
 }
 
 // 处理长短信分片
-void handleLongSMSFragment(const String& sender, const String& rawContent, int smsIndex) {
-  // 解析长短信信息
-  LongSMSInfo info = parseLongSMSInfo(rawContent);
-  
-  if (!info.valid) {
+static void handleLongSMSFragment(const PDUInfo& info, int smsIndex, bool listEntry) {
+  if (info.seq <= 0 || info.seq > info.total) {
     LOGW("LONG_SMS", "long_sms_parse_fail");
     requestSMSFullScan();
     return;
   }
-  
-  // 存储分片
-  storeLongSMSFragment(sender, info, rawContent, smsIndex);
-  
-  // 检查是否需要读取更多分片
-  if (needMoreFragments(sender, info.refNum, info.totalParts)) {
-    readMoreLongSMSFragments(info.totalParts);
-  } else {
-    // 所有分片已收集，拼接完整短信
-    assembleAndProcessLongSMS(sender, info.refNum);
-  }
-}
-
-// 解析长短信信息
-LongSMSInfo parseLongSMSInfo(const String& pduData) {
-  LongSMSInfo info = {0, 0, 0, false};
-
-  PDUInfo pduInfo = parsePDU(pduData);
-  if (pduInfo.valid && pduInfo.hasUDH && pduInfo.total > 1 && pduInfo.seq > 0 && pduInfo.seq <= pduInfo.total) {
-    info.refNum = pduInfo.ref;
-    info.totalParts = pduInfo.total;
-    info.currentPart = pduInfo.seq;
-    info.valid = true;
-  }
-  
-  return info;
-}
-
-// 存储长短信分片
-void storeLongSMSFragment(const String& sender, const LongSMSInfo& info, const String& rawContent, int smsIndex) {
-  if (!info.valid) return;
   size_t fragmentCount = 0;
   for (const auto& senderGroup : longSMSBuffer) {
     for (const auto& group : senderGroup.second) fragmentCount += group.second.size();
@@ -217,20 +131,20 @@ void storeLongSMSFragment(const String& sender, const LongSMSInfo& info, const S
     return;
   }
   LongSMSFragment fragment;
-  fragment.content = decodeUnicodeContent(rawContent);
+  fragment.content = decodePduContent(info);
   if (smsIndex >= 0) fragment.smsIndexes.push_back(smsIndex);
-  fragment.totalParts = info.totalParts;
-  fragment.dcs = parsePDU(rawContent).dcs;
+  fragment.totalParts = info.total;
+  fragment.dcs = info.dcs;
   fragment.timestamp = millis();
 
-  auto& group = longSMSBuffer[sender][info.refNum];
-  if (!group.empty() && (group.begin()->second.totalParts != info.totalParts ||
+  auto& group = longSMSBuffer[info.sender][info.ref];
+  if (!group.empty() && (group.begin()->second.totalParts != info.total ||
       group.begin()->second.dcs != fragment.dcs)) {
     group.begin()->second.conflict = true;
     requestSMSFullScan();
     return;
   }
-  auto existing = group.find(info.currentPart);
+  auto existing = group.find(info.seq);
   if (existing != group.end()) {
     if (existing->second.content != fragment.content) {
       existing->second.conflict = true;
@@ -241,164 +155,57 @@ void storeLongSMSFragment(const String& sender, const LongSMSInfo& info, const S
     if (smsIndex >= 0 && std::find(indexes.begin(), indexes.end(), smsIndex) == indexes.end()) {
       indexes.push_back(smsIndex);
     }
-    return;
+  } else {
+    group[info.seq] = fragment;
+    LOGI("LONG_SMS", "long_sms_store_fragment",
+         String(info.seq).c_str(), String(info.total).c_str(), String(info.ref).c_str());
   }
-  group[info.currentPart] = fragment;
-  
-  LOGI("LONG_SMS", "long_sms_store_fragment",
-       String(info.currentPart).c_str(),
-       String(info.totalParts).c_str(),
-       String(info.refNum).c_str());
-}
-
-// 检查是否需要更多分片
-bool needMoreFragments(const String& sender, int refNum, int totalParts) {
-  if (longSMSBuffer.find(sender) == longSMSBuffer.end()) return true;
-  if (longSMSBuffer[sender].find(refNum) == longSMSBuffer[sender].end()) return true;
-  
-  return longSMSBuffer[sender][refNum].size() < totalParts;
-}
-
-// 读取更多长短信分片
-void readMoreLongSMSFragments(int totalParts) {
-  // 长短信分片处理已移至批量模式
-  LOGD("LONG_SMS", "long_sms_wait_more");
+  if (!listEntry && !manualCMGRMode && admitMultipartGroup(info.sender, group)) {
+    auto& groups = longSMSBuffer[info.sender];
+    groups.erase(info.ref);
+    if (groups.empty()) longSMSBuffer.erase(info.sender);
+  }
 }
 
 // 拼接并处理完整长短信
-void assembleAndProcessLongSMS(const String& sender, int refNum) {
-  if (longSMSBuffer.find(sender) == longSMSBuffer.end() || 
-      longSMSBuffer[sender].find(refNum) == longSMSBuffer[sender].end()) {
-    return;
-  }
-  
-  auto& fragments = longSMSBuffer[sender][refNum];
-  if (fragments.empty()) return;
+static bool admitMultipartGroup(const String& sender, const std::map<int, LongSMSFragment>& fragments) {
+  if (fragments.empty()) return false;
   String fullContent = "";
   int totalParts = fragments.begin()->second.totalParts;
+  if (fragments.size() != static_cast<size_t>(totalParts)) return false;
   for (int part = 1; part <= totalParts; part++) {
     auto entry = fragments.find(part);
     if (entry == fragments.end() || entry->second.conflict ||
-        entry->second.totalParts != totalParts) return;
-    fullContent += entry->second.content;
-  }
-  
-  if (!fullContent.isEmpty()) {
-    if (!processSingleSMS(sender, fullContent, NO_SIM_SMS_INDEX)) return;
-    
-    // 删除所有分片
-    for (auto& fragment : fragments) {
-      for (int index : fragment.second.smsIndexes) deleteSMS(index);
-    }
-  }
-  
-  // 清理缓存
-  longSMSBuffer[sender].erase(refNum);
-  if (longSMSBuffer[sender].empty()) {
-    longSMSBuffer.erase(sender);
-  }
-}
-
-// 从临时文件处理长短信
-void processLongSMSFromTemp(File& file) {
-  String line;
-  std::map<String, std::map<int, std::vector<TempSMSData>>> longSMSGroups;
-  int longSMSCount = 0;
-  
-  // 第一遍：收集所有长短信分片
-  while (file.available()) {
-    line = file.readStringUntil('\n');
-    TempSMSData data = parseTempSMSLine(line);
-    
-    if (data.sender.isEmpty()) continue;
-    
-    if (isLongSMS(data.rawContent)) {
-      LongSMSInfo info = parseLongSMSInfo(data.rawContent);
-      if (info.valid) {
-        longSMSGroups[data.sender][info.refNum].push_back(data);
-        longSMSCount++;
-      }
-    }
-  }
-  
-  LOGI("SMS_BATCH", "sms_batch_long_count", String(longSMSCount).c_str());
-  
-  // 第二遍：处理完整的长短信组
-  int processedGroups = 0;
-  for (auto& senderGroup : longSMSGroups) {
-    for (auto& refGroup : senderGroup.second) {
-      processCompleteLongSMSGroup(senderGroup.first, refGroup.first, refGroup.second);
-      processedGroups++;
-    }
-  }
-  
-  LOGI("SMS_BATCH", "sms_batch_long_groups", String(processedGroups).c_str());
-}
-
-// 从临时文件处理普通短信
-void processNormalSMSFromTemp(File& file) {
-  String line;
-  int normalCount = 0;
-  
-  while (file.available()) {
-    line = file.readStringUntil('\n');
-    TempSMSData data = parseTempSMSLine(line);
-    
-    if (data.sender.isEmpty()) continue;
-    
-    if (!isLongSMS(data.rawContent)) {
-      if (!parsePDU(data.rawContent).valid) {
-        requestSMSFullScan();
-        continue;
-      }
-      String content = decodeUnicodeContent(data.rawContent);
-      processSingleSMS(data.sender, content, data.smsIndex);
-      normalCount++;
-    }
-  }
-  
-  LOGI("SMS_BATCH", "sms_batch_normal_count", String(normalCount).c_str());
-}
-
-// 解析临时文件行
-TempSMSData parseTempSMSLine(const String& line) {
-  TempSMSData data{};
-  
-  int firstPipe = line.indexOf('|');
-  int secondPipe = line.indexOf('|', firstPipe + 1);
-  
-  if (firstPipe > 0 && secondPipe > firstPipe) {
-    String indexStr = line.substring(secondPipe + 1);
-    indexStr.trim();
-    if (!parseNonNegativeIntInput(indexStr.c_str(), indexStr.length(), data.smsIndex)) {
-      LOGW("SMS_TEMP", "sms_invalid_index");
+        entry->second.totalParts != totalParts) return false;
+    if (!fullContent.concat(entry->second.content)) {
       requestSMSFullScan();
-      return data;
+      return false;
     }
-    data.sender = line.substring(0, firstPipe);
-    data.rawContent = line.substring(firstPipe + 1, secondPipe);
   }
   
-  return data;
+  if (!processSingleSMS(sender, fullContent, NO_SIM_SMS_INDEX)) return false;
+  for (const auto& fragment : fragments) {
+    for (int index : fragment.second.smsIndexes) deleteSMS(index);
+  }
+  return true;
 }
 
-// 处理完整的长短信组
-void processCompleteLongSMSGroup(const String& sender, int refNum, std::vector<TempSMSData>& fragments) {
-  for (const auto& fragment : fragments) {
-    LongSMSInfo info = parseLongSMSInfo(fragment.rawContent);
-    if (info.valid && info.refNum == refNum) {
-      storeLongSMSFragment(sender, info, fragment.rawContent, fragment.smsIndex);
+void finishMultipartScan() {
+  // A later slot in the same scan may conflict with an otherwise complete group.
+  for (auto sender = longSMSBuffer.begin(); sender != longSMSBuffer.end();) {
+    auto& groups = sender->second;
+    for (auto it = groups.begin(); it != groups.end();) {
+      if (admitMultipartGroup(sender->first, it->second)) it = groups.erase(it);
+      else ++it;
     }
+    if (groups.empty()) sender = longSMSBuffer.erase(sender);
+    else ++sender;
   }
-  assembleAndProcessLongSMS(sender, refNum);
 }
 
 // 处理AT+CMGL="ALL"响应
 void processCMGLResponse(const String& response) {
   LOGI("SMS_CMGL", "sms_cmgl_process_start", String(response.length()).c_str());
-  
-  // 清空临时存储
-  clearTempSMSStorage();
   
   // 按行分割响应
   int startPos = 0;
@@ -435,9 +242,7 @@ void processCMGLResponse(const String& response) {
   }
   
   LOGI("SMS_CMGL", "sms_cmgl_new_count", String(smsCount).c_str());
-  
-  // 处理收集到的短信
-  processBatchedSMS();
+  finishMultipartScan();
 }
 
 // 处理单条CMGL条目
@@ -454,15 +259,7 @@ void processSingleCMGLEntry(const String& entry) {
     return;
   }
   
-  String sender = extractSender(entry);
-  String rawContent = extractRawContent(entry);
-  
-  if (!sender.isEmpty() && !rawContent.isEmpty()) {
-    String rawSummary = "len=";
-    rawSummary += String(rawContent.length());
-    LOGI("SMS_RAW", "sms_raw_entry", String(smsIndex).c_str(), sender.c_str(), rawSummary.c_str());
-    storeTempSMS(sender, rawContent, smsIndex);
-  }
+  handleReceivedPDU(extractRawContent(entry), smsIndex, true);
 }
 
 // 检查是否为长短信PDU
@@ -556,110 +353,6 @@ static bool isHexPayload(const String& data) {
   return true;
 }
 
-static int countUtf8CjkLeadBytes(const String& text) {
-  int count = 0;
-  for (int i = 0; i < text.length(); i++) {
-    unsigned char c = (unsigned char)text.charAt(i);
-    if (c >= 0xE4 && c <= 0xE9) {
-      count++;
-    }
-  }
-  return count;
-}
-
-static int countOccurrences(const String& text, const char* token) {
-  if (!token || token[0] == '\0') return 0;
-  int count = 0;
-  int pos = 0;
-  int tokenLen = strlen(token);
-  while (true) {
-    int found = text.indexOf(token, pos);
-    if (found < 0) break;
-    count++;
-    pos = found + tokenLen;
-  }
-  return count;
-}
-
-static int countGsmArtifactChars(const String& text) {
-  static const char* artifacts[] = {
-    "£","¥","è","é","ù","ì","ò","Ç","Ø","ø","Å","å",
-    "Δ","Φ","Γ","Λ","Ω","Π","Ψ","Σ","Θ","Ξ","Æ","æ",
-    "ß","É","¤","¡","Ä","Ö","Ñ","Ü","§","¿","ä","ö","ñ","ü","à"
-  };
-  int count = 0;
-  for (size_t i = 0; i < (sizeof(artifacts) / sizeof(artifacts[0])); i++) {
-    count += countOccurrences(text, artifacts[i]);
-  }
-  return count;
-}
-
-static int countUnicodeReplacementChars(const String& text) {
-  return countOccurrences(text, "�");
-}
-
-static int countVisibleUnicodeChars(const String& text) {
-  int count = 0;
-  for (int i = 0; i < text.length(); i++) {
-    unsigned char c = (unsigned char)text.charAt(i);
-    if ((c >= 32 && c <= 126) || c == '\n' || c == '\r' || c == '\t') {
-      count++;
-      continue;
-    }
-    if ((c & 0xC0) == 0x80) {
-      continue;
-    }
-    if (c >= 0xC2) {
-      count++;
-    }
-  }
-  return count;
-}
-
-static int countNonAsciiUnicodeChars(const String& text) {
-  int count = 0;
-  for (int i = 0; i < text.length(); i++) {
-    unsigned char c = (unsigned char)text.charAt(i);
-    if ((c & 0xC0) == 0x80) {
-      continue;
-    }
-    if (c >= 0xC2) {
-      count++;
-    }
-  }
-  return count;
-}
-
-static bool shouldPreferUcs2(const String& sevenBitText, const String& ucs2Text) {
-  if (ucs2Text.isEmpty()) return false;
-  if (sevenBitText.isEmpty()) return true;
-
-  int sevenCjk = countUtf8CjkLeadBytes(sevenBitText);
-  int ucs2Cjk = countUtf8CjkLeadBytes(ucs2Text);
-  int sevenArtifacts = countGsmArtifactChars(sevenBitText);
-  int ucs2Replacement = countUnicodeReplacementChars(ucs2Text);
-  int sevenReplacement = countUnicodeReplacementChars(sevenBitText);
-  int ucs2Visible = countVisibleUnicodeChars(ucs2Text);
-  int sevenVisible = countVisibleUnicodeChars(sevenBitText);
-  int ucs2NonAscii = countNonAsciiUnicodeChars(ucs2Text);
-
-  // 典型“把UCS2当7-bit解码”会出现大量GSM扩展字符，同时UCS2候选含有CJK字节
-  if (ucs2Cjk >= 2 && sevenCjk == 0 && sevenArtifacts >= 4) {
-    return true;
-  }
-
-  // 对俄文、阿拉伯文、希伯来文等非拉丁脚本，使用可见字符数和替代字符数做更通用判断
-  if (ucs2NonAscii >= 2 && sevenArtifacts >= 4 && ucs2Replacement <= sevenReplacement) {
-    return true;
-  }
-
-  if (ucs2Visible >= 6 && sevenArtifacts >= 6 && ucs2Visible > sevenVisible && ucs2Replacement == 0) {
-    return true;
-  }
-
-  return false;
-}
-
 static int getAlphaAddressSeptetCount(int oaLenSemiOctets, int addrBytes) {
   if (oaLenSemiOctets <= 0 || addrBytes <= 0) return 0;
   // TP-OA length is in semi-octets. For alphanumeric OA, septet count can be derived from bits.
@@ -669,31 +362,6 @@ static int getAlphaAddressSeptetCount(int oaLenSemiOctets, int addrBytes) {
     return fromBytes;
   }
   return fromSemiOctets;
-}
-
-// 智能解码短信内容
-String decodeUnicodeContent(const String& hexData) {
-  if (hexData.isEmpty()) return "";
-
-  // 文本模式下可能直接返回可读内容，此时不要再当hex解码
-  if (!isHexPayload(hexData)) {
-    return hexData;
-  }
-  
-  // 首先尝试从完整PDU中提取内容
-  String pduContent = extractContentFromPDU(hexData);
-  if (!pduContent.isEmpty()) {
-    return pduContent;
-  }
-  
-  // PDU解析失败时，做UCS2/7-bit兜底选择
-  String ucs2Result = decodeUCS2BE(hexData);
-  String gsmResult = decode7Bit(hexData, hexData.length() / 2);
-  if (shouldPreferUcs2(gsmResult, ucs2Result)) {
-    return ucs2Result;
-  }
-  if (!gsmResult.isEmpty()) return gsmResult;
-  return ucs2Result;
 }
 
 // 验证短信内容是否有效（非乱码）
@@ -799,107 +467,10 @@ static String normalizeSender(const String& sender) {
   return "Unknown";
 }
 
-// 从PDU数据中提取发送方号码
-String extractSenderFromPDU(const String& pduData) {
-  if (pduData.length() < 20) return "";
-  
-  // 跳过SMSC长度和地址
-  int pos = 0;
-  int smscLen = strtol(pduData.substring(pos, pos + 2).c_str(), NULL, 16);
-  pos += 2 + smscLen * 2;
-    
-    if (pos + 2 > pduData.length()) return "";
-    
-    // 跳过PDU类型
-    pos += 2;
-    
-    if (pos + 2 > pduData.length()) return "";
-    
-    // 读取发送方地址长度
-    int senderLen = strtol(pduData.substring(pos, pos + 2).c_str(), NULL, 16);
-    pos += 2;
-    
-    if (pos + 2 > pduData.length()) return "";
-    
-    // 读取发送方地址类型
-    int addrType = strtol(pduData.substring(pos, pos + 2).c_str(), NULL, 16);
-    pos += 2;
-    
-    // 发送方地址长度字段按 semi-octet 计数；地址值总字节数统一按该长度换算
-    bool alphaAddr = ((addrType & 0x70) == 0x50);
-    int senderBytes = (senderLen + 1) / 2;
-    if (pos + senderBytes * 2 > pduData.length()) return "";
-    
-    // 提取并解码发送方号码
-    String senderHex = pduData.substring(pos, pos + senderBytes * 2);
-    String sender = "";
-    
-    if (alphaAddr) {
-      // 字母数字格式，7bit解码
-      int septetCount = getAlphaAddressSeptetCount(senderLen, senderBytes);
-      String decoded = decode7Bit(senderHex, septetCount);
-      return normalizeSender(decoded.isEmpty() ? senderHex : decoded);
-    }
-
-    // 数字格式，交换每对数字
-    for (int i = 0; i < senderHex.length(); i += 2) {
-      if (i + 1 < senderHex.length()) {
-        uint8_t lo = senderHex.charAt(i + 1);
-        uint8_t hi = senderHex.charAt(i);
-        uint8_t loVal = (lo >= '0' && lo <= '9') ? (lo - '0') :
-                        (lo >= 'A' && lo <= 'F') ? (lo - 'A' + 10) :
-                        (lo >= 'a' && lo <= 'f') ? (lo - 'a' + 10) : 0xFF;
-        uint8_t hiVal = (hi >= '0' && hi <= '9') ? (hi - '0') :
-                        (hi >= 'A' && hi <= 'F') ? (hi - 'A' + 10) :
-                        (hi >= 'a' && hi <= 'f') ? (hi - 'a' + 10) : 0xFF;
-
-        if (loVal <= 9) sender += char('0' + loVal);
-        if (hiVal <= 9 && hiVal != 0x0F) sender += char('0' + hiVal);
-      }
-    }
-    
-  return normalizeSender(sender);
-}
-
-// 提取发送方号码
-String extractSender(const String& rawData) {
-  // 查找+CMGR:行
-  int cmgrPos = rawData.indexOf("+CMGR:");
-  if (cmgrPos >= 0) {
-    String headerLine = rawData.substring(cmgrPos);
-    int newlinePos = headerLine.indexOf('\n');
-    if (newlinePos > 0) headerLine = headerLine.substring(0, newlinePos);
-    
-    // 解析+CMGR: "REC READ","10086900","","25/08/25,10:23:55+32"
-    // 第二个引号对是发送方号码
-    int firstQuote = headerLine.indexOf('"');
-    if (firstQuote >= 0) {
-      int secondQuote = headerLine.indexOf('"', firstQuote + 1);
-      if (secondQuote > firstQuote) {
-        int thirdQuote = headerLine.indexOf('"', secondQuote + 1);
-        if (thirdQuote >= 0) {
-          int fourthQuote = headerLine.indexOf('"', thirdQuote + 1);
-          if (fourthQuote > thirdQuote) {
-            return normalizeSender(headerLine.substring(thirdQuote + 1, fourthQuote));
-          }
-        }
-      }
-    }
-  }
-  
-  // 如果文本模式解析失败，尝试从PDU数据中提取
-  String rawContent = extractRawContent(rawData);
-  if (!rawContent.isEmpty()) {
-    return extractSenderFromPDU(rawContent);
-  }
-  
-  return "";
-}
-
 // 解析完整PDU并提取用户数据
 PDUInfo parsePDU(const String& pduData) {
   PDUInfo info = {"", 0, false, 0, 0, 0, "", 0, 0, 0, 0};
-  if (pduData.length() < 20) return info;
+  if (pduData.length() < 20 || !isHexPayload(pduData)) return info;
   
   // 转换为字节数组
   std::vector<uint8_t> p;
@@ -955,7 +526,7 @@ PDUInfo parsePDU(const String& pduData) {
         if (lo <= 9 && info.sender.length() < senderLen) info.sender += char('0' + lo);
         if (hi <= 9 && hi != 0x0F && info.sender.length() < senderLen) info.sender += char('0' + hi);
       }
-      if ((toa & 0x90) == 0x90 && !info.sender.startsWith("+")) {
+      if ((toa & 0x70) == 0x10 && !info.sender.startsWith("+")) {
         info.sender = "+" + info.sender;
       }
       info.sender = normalizeSender(info.sender);
@@ -1043,8 +614,7 @@ PDUInfo parsePDU(const String& pduData) {
 }
 
 // 从PDU数据中提取短信内容
-String extractContentFromPDU(const String& pduData) {
-  PDUInfo info = parsePDU(pduData);
+static String decodePduContent(const PDUInfo& info) {
   if (info.userData.isEmpty()) return "";
   
   // 根据DCS解码
@@ -1054,13 +624,7 @@ String extractContentFromPDU(const String& pduData) {
   if ((info.dcs & 0x0C) == 0x04) {
     return decode8Bit(info.userData, info.userData.length() / 2);
   }
-  String sevenBitText = decode7BitWithOffset(info.userData, info.septetCount, info.skipBits);
-  String ucs2Text = decodeUCS2BE(info.userData);
-  if (shouldPreferUcs2(sevenBitText, ucs2Text)) {
-    LOGW("SMS_PARSE", "sms_decode_fallback_ucs2");
-    return ucs2Text;
-  }
-  return sevenBitText;
+  return decode7BitWithOffset(info.userData, info.septetCount, info.skipBits);
 }
 
 // 7bit解码函数（兼容UDH对齐）
@@ -1227,9 +791,10 @@ static uint32_t decodeWindows1252Byte(uint8_t byteValue) {
 
 // 提取原始内容
 String extractRawContent(const String& rawData) {
-  int cmgrPos = rawData.indexOf("+CMGR:");
-  if (cmgrPos >= 0) {
-    int lineEnd = rawData.indexOf('\n', cmgrPos);
+  int headerPos = rawData.indexOf("+CMGR:");
+  if (headerPos < 0) headerPos = rawData.indexOf("+CMGL:");
+  if (headerPos >= 0) {
+    int lineEnd = rawData.indexOf('\n', headerPos);
     if (lineEnd >= 0) {
       int nextLineStart = lineEnd + 1;
       int nextLineEnd = rawData.indexOf('\n', nextLineStart);
@@ -1272,8 +837,6 @@ void startCMGLRead() {
   
   LOGI("SMS_CMGL", "sms_cmgl_start_all");
   
-  // 清空临时存储和缓冲区
-  clearTempSMSStorage();
   smsReadBuffer = "";
   
   // 发送AT+CMGL="ALL"指令
@@ -1288,33 +851,6 @@ void startCMGLRead() {
   currentSMSIndex = -1; // 标记为CMGL模式
   cmglReceiving = false;
   cmglStartTime = 0;
-}
-
-// 临时存储短信到flash
-void storeTempSMS(const String& sender, const String& rawContent, int smsIndex) {
-  String tempData = sender + "|" + rawContent + "|" + String(smsIndex) + "\n";
-  
-  File file = SPIFFS.open("/temp_sms.txt", "a");
-  if (file) {
-    file.print(tempData);
-    file.close();
-  }
-  
-  // 已存储到临时文件
-  LOGD("SMS_TEMP", "sms_temp_stored", String(smsIndex).c_str());
-}
-
-// 从CMGR响应存储临时短信
-void storeTempSMSFromCMGR(const String& rawData, int smsIndex) {
-  String sender = extractSender(rawData);
-  String rawContent = extractRawContent(rawData);
-  
-  if (!sender.isEmpty() && !rawContent.isEmpty()) {
-    storeTempSMS(sender, rawContent, smsIndex);
-    LOGD("SMS_CMGR", "sms_cmgr_store", String(smsIndex).c_str(), sender.c_str());
-  } else {
-    LOGW("SMS_CMGR", "sms_cmgr_parse_fail", String(smsIndex).c_str());
-  }
 }
 
 // 验证PDU长度
@@ -1456,12 +992,13 @@ String storeSegmentAndAssemble(const String& sender, uint16_t ref, uint8_t total
 }
 
 // 处理CMT PDU数据
-void handleCMTPDU(const String& pduHex) {
+static void handleReceivedPDU(const String& pduHex, int smsIndex, bool listEntry) {
   // 从PDU解析所有信息
   PDUInfo info = parsePDU(pduHex);
   
   if (!info.valid) {
     LOGW("SMS_CMT", "sms_cmt_sender_parse_fail");
+    if (smsIndex >= 0) requestSMSFullScan();
     return;
   }
   
@@ -1475,26 +1012,14 @@ void handleCMTPDU(const String& pduHex) {
          String(info.seq).c_str(),
          String(info.total).c_str());
     
-    String segment = "";
-    if ((info.dcs & 0x0C) == 0x08) {
-      segment = decodeUCS2BE(info.userData);
-    } else if ((info.dcs & 0x0C) == 0x04) {
-      segment = decode8Bit(info.userData, info.userData.length() / 2);
-    } else {
-      segment = decode7BitWithOffset(info.userData, info.septetCount, info.skipBits);
-    }
-    handleLongSMSFragment(info.sender, pduHex, NO_SIM_SMS_INDEX);
+    handleLongSMSFragment(info, smsIndex, listEntry);
   } else {
-    String content = "";
-    if ((info.dcs & 0x0C) == 0x08) {
-      content = decodeUCS2BE(info.userData);
-    } else if ((info.dcs & 0x0C) == 0x04) {
-      content = decode8Bit(info.userData, info.userData.length() / 2);
-    } else {
-      content = decode7BitWithOffset(info.userData, info.septetCount, info.skipBits);
-    }
-    processSingleSMS(info.sender, content, NO_SIM_SMS_INDEX);
+    processSingleSMS(info.sender, decodePduContent(info), smsIndex);
   }
+}
+
+void handleCMTPDU(const String& pduHex) {
+  handleReceivedPDU(pduHex, NO_SIM_SMS_INDEX);
 }
 
 // 处理CMT短信数据
@@ -1506,44 +1031,7 @@ void handleCMTSMS(const String& cmtData) {
     return;
   }
   
-  // 从PDU解析所有信息
-  PDUInfo info = parsePDU(cmt.pduHex);
-  
-  if (info.sender.isEmpty()) {
-    LOGW("SMS_CMT", "sms_cmt_sender_parse_fail");
-    return;
-  }
-  
-  LOGD("SMS_CMT", "sms_cmt_parsed", info.sender.c_str(), String(info.dcs, HEX).c_str());
-  
-  // 处理长短信或普通短信
-  if (info.hasUDH && info.total > 1) {
-    LOGI("SMS_CMT", "sms_cmt_long_fragment",
-         info.sender.c_str(),
-         String(info.ref).c_str(),
-         String(info.seq).c_str(),
-         String(info.total).c_str());
-    
-    String segment = "";
-    if ((info.dcs & 0x0C) == 0x08) {
-      segment = decodeUCS2BE(info.userData);
-    } else if ((info.dcs & 0x0C) == 0x04) {
-      segment = decode8Bit(info.userData, info.userData.length() / 2);
-    } else {
-      segment = decode7BitWithOffset(info.userData, info.septetCount, info.skipBits);
-    }
-    handleLongSMSFragment(info.sender, cmt.pduHex, NO_SIM_SMS_INDEX);
-  } else {
-    String content = "";
-    if ((info.dcs & 0x0C) == 0x08) {
-      content = decodeUCS2BE(info.userData);
-    } else if ((info.dcs & 0x0C) == 0x04) {
-      content = decode8Bit(info.userData, info.userData.length() / 2);
-    } else {
-      content = decode7BitWithOffset(info.userData, info.septetCount, info.skipBits);
-    }
-    processSingleSMS(info.sender, content, NO_SIM_SMS_INDEX);
-  }
+  handleCMTPDU(cmt.pduHex);
 }
 
 // CMT短信缓存
@@ -1613,33 +1101,4 @@ void cleanupLongSMSBuffers() {
       }
     }
   }
-}
-
-void clearTempSMSStorage() {
-  SPIFFS.remove("/temp_sms.txt");
-}
-
-// 处理所有批量读取的短信
-void processBatchedSMS() {
-  LOGI("SMS_BATCH", "sms_batch_start");
-  
-  File file = SPIFFS.open("/temp_sms.txt", "r");
-  if (!file) {
-    LOGW("SMS_BATCH", "sms_batch_temp_missing");
-    return;
-  }
-  
-  // 检查文件大小
-  size_t fileSize = file.size();
-  LOGI("SMS_BATCH", "sms_batch_temp_size", String(fileSize).c_str());
-  
-  // 分两阶段：1.处理长短信 2.处理普通短信
-  processLongSMSFromTemp(file);
-  file.seek(0);
-  processNormalSMSFromTemp(file);
-  
-  file.close();
-  SPIFFS.remove("/temp_sms.txt");
-  
-  LOGI("SMS_BATCH", "sms_batch_done");
 }

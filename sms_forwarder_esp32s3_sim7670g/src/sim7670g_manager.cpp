@@ -452,13 +452,7 @@ static void finishSMSRead(bool success) {
   smsReadBuffer = "";
   if (success && response.indexOf("+CMGR:") >= 0) {
     foundSMSCount++;
-    if (manualCMGRMode) {
-      extern void storeTempSMSFromCMGR(const String& rawData, int smsIndex);
-      storeTempSMSFromCMGR(response, currentSMSIndex);
-    } else {
-      extern void handleRawSMSData(const String& rawData, int smsIndex);
-      handleRawSMSData(response, currentSMSIndex);
-    }
+    handleRawSMSData(response, currentSMSIndex);
   } else if (!manualCMGRMode) {
     requestSMSFullScan();
   }
@@ -466,8 +460,7 @@ static void finishSMSRead(bool success) {
     currentCMGRIndex++;
     if (foundSMSCount >= totalSMSCount || currentCMGRIndex > maxSMSIndex) {
       manualCMGRMode = false;
-      extern void processBatchedSMS();
-      processBatchedSMS();
+      finishMultipartScan();
     } else {
       readSMSByIndex(currentCMGRIndex);
     }
@@ -693,8 +686,6 @@ void processLine(String line) {
         manualCMGRMode = true;
         currentCMGRIndex = 0;
         foundSMSCount = 0;
-        extern void clearTempSMSStorage();
-        clearTempSMSStorage();
         LOGI("SMS_MANUAL", "sms_manual_cmgr_start", String(maxSMSIndex).c_str());
         readSMSByIndex(currentCMGRIndex);
       }

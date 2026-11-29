@@ -3,10 +3,13 @@
 ## Message Ownership
 
 - A SIM-backed message is admitted only after its local record has been completely written, flushed, reopened and verified. Filtered and invalid messages also require durable admission before SIM deletion.
-- History is bounded to 50 records and a 48 KiB file budget, with space reserved for status growth. Only terminal records can be evicted. A store full of pending work rejects new admission and keeps the source on the SIM for a later scan.
+- History is bounded to 50 records and a 48 KiB file budget. Admission reserves room **per record** for the longest delivery status, retry error and attempt timestamp it may still need. A store of long pending messages can therefore fill before it reaches 50. Only terminal records can be evicted. Rejected messages stay on the SIM for a later scan. Clearing history does not recycle IDs that an outstanding notification might still reference.
+- Scans pass the modem's slot number directly to admission, without a temporary text file. Indexed and direct PDU reception use the same sender and declared encoding. A valid GSM-7 message is not reinterpreted as UCS2 based on its characters.
 - CMGR/live, batch scans and direct multipart arrivals share the assembly buffer. Conflicting parts are not combined. SIM indices remain until all parts are present and the assembled record is saved. The live fragment buffer is bounded to 128 fragments.
 - SIM deletion is separate from delivery. A delete failure or power loss between storing and deletion can cause re-admission. Remote delivery followed by a lost acknowledgement can also be retried. The guarantee is at-least-once, not exactly-once.
 - Direct `+CMT` delivery has no guaranteed SIM copy. Default `CNMI` setup uses SIM-backed `+CMTI`; use that mode when durable recovery matters. Buffer exhaustion or power loss can still lose a direct-only message.
+
+On mount failure, first-boot formatting is allowed only after the **entire SPIFFS partition** has been read successfully as erased (`0xff`). SMS recovery tries the primary, backup, temporary and quarantined history, in that order. An I/O or allocation failure is not permission to replace a newer file with an older one. If history exists but cannot be recovered, startup stops before modem and Web services start. Check the serial console, back up the partition and retry after correcting the storage problem; do not upload a blank filesystem to an in-service device.
 
 ## Notification Results
 
@@ -35,6 +38,8 @@ Recovery sets the username to `admin`, enables authentication and restores passw
 The default credentials are public and the console uses HTTP Basic authentication. Use it only on a trusted network and do not expose it through router port forwarding. HTTPS verification for outbound notifications does not encrypt the management UI. SPIFFS/NVS are not encrypted by this firmware, and physical flash access can reveal stored secrets.
 
 ## Safe Configuration Updates
+
+Before replacing the saved configuration, the writer verifies the temporary file's bytes and reopens it using the same JSON parser, capacity and field checks as startup. If a large filter list cannot be reloaded, saving fails and the previous configuration remains authoritative.
 
 `GET /api/config` does not return saved WiFi passwords, provider keys/tokens/chat IDs, provider URLs/webhooks, or APN credentials. It supplies `hasPassword`, `hasKey`, `hasToken`, `hasChatId`, `hasUrl`, `hasWebhook`, `hasApnUser`, and `hasApnPass` flags on the relevant objects. Responses are marked `Cache-Control: no-store`.
 

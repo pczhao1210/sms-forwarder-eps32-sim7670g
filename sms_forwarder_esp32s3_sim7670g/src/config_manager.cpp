@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <SPIFFS.h>
 #include <initializer_list>
+#include <esp_partition.h>
 
 #include "sms_filter.h"
 #include "verified_file.h"
@@ -252,21 +253,35 @@ static void normalizeConfigValues() {
   config.watchdog.timeout = clampIntValue(config.watchdog.timeout, 10, 300);
 }
 
-void initConfig() {
+static bool isSpiffsPartitionErased() {
+  const esp_partition_t* partition = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, nullptr);
+  if (!partition || !partition->size) return false;
+  uint8_t bytes[1024];
+  for (size_t offset = 0; offset < partition->size; offset += sizeof(bytes)) {
+    size_t count = partition->size - offset;
+    if (count > sizeof(bytes)) count = sizeof(bytes);
+    if (esp_partition_read(partition, offset, bytes, count) != ESP_OK) return false;
+    for (size_t i = 0; i < count; ++i) {
+      if (bytes[i] != 0xff) return false;
+    }
+  }
+  return true;
+}
+
+bool initConfig() {
   if (!initBootstrapCredentials()) {
     setDefaultConfig();
     Serial.println("[SETUP] Credential storage unavailable; network setup is locked.");
-    return;
+    return false;
   }
   setDefaultConfig();
   Serial.println("初始化SPIFFS...");
   if (!spiffsInitialized) {
     if (!SPIFFS.begin(false)) {
-      Serial.println("SPIFFS首次初始化失败，尝试格式化...");
-      if (!SPIFFS.begin(true)) {
-        Serial.println("SPIFFS格式化失败，无法使用SPIFFS");
-        printBootstrapAccess();
-        return;
+      if (!isSpiffsPartitionErased() || !SPIFFS.begin(true)) {
+        Serial.println("SPIFFS挂载失败，未能确认空白分区或初始化失败；请备份检查后重启");
+        return false;
       }
       Serial.println("SPIFFS格式化成功");
     } else {
@@ -277,6 +292,7 @@ void initConfig() {
 
   loadConfig();
   printBootstrapAccess();
+  return true;
 }
 
 void loadConfig() {
@@ -473,9 +489,9 @@ bool saveConfig() {
   VerifiedFileWriter writer(file);
   size_t bytesWritten = serializeJson(doc, writer);
   bool verified = writer.finish(CONFIG_TMP_PATH);
-  if (!verified || bytesWritten != measureJson(doc)) {
+  if (!verified || bytesWritten != measureJson(doc) || !readConfigDocument(CONFIG_TMP_PATH, doc)) {
     SPIFFS.remove(CONFIG_TMP_PATH);
-    Serial.println("配置写入失败");
+    Serial.println("配置写入或回读验证失败");
     return false;
   }
 

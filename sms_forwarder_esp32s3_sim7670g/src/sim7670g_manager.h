@@ -81,10 +81,8 @@ void requestSMSFullScan();
 
 // 短信处理函数声明（在sms_handler.cpp中实现）
 void handleRawSMSData(const String& rawData, int smsIndex);
+void finishMultipartScan();
 void deleteSMS(int index);
-void storeTempSMSFromCMGR(const String& rawData, int smsIndex);
-void clearTempSMSStorage();
-void processBatchedSMS();
 void handleCMTSMS(const String& cmtData);
 void handleCMTPDU(const String& pduHex);
 void storePendingCMTSMS(const String& pduHex);

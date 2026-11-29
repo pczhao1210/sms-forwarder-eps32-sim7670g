@@ -91,6 +91,7 @@ If you forget a custom Web password, send `RESET WEB AUTH` followed by a newline
 - Custom DNS can be configured from the web UI. Static IP is only needed when you want to force static IP and DNS together.
 - SMS records and logs are stored locally with bounded retention to protect flash and memory.
 - SIM-backed messages are deleted only after durable local admission. Pending deliveries are protected from history eviction; a full pending store retains new messages on the SIM for a later scan.
+- A nonblank SPIFFS partition is not formatted on mount failure. If startup cannot recover SMS history, modem and Web services stay off; check the serial console and back up the partition before attempting repair.
 - SIM slot `0` is valid (for example, `+CMTI: "SM",0`). Notifications and manual/startup scans include it; direct `+CMT` messages have no SIM slot and must not delete slot `0`.
 - Delivery succeeds when at least one enabled channel acknowledges it. Retries and reboot recovery are at-least-once, not exactly-once. Notification tests run asynchronously and cover all six channels.
 - Outbound SMS is one UCS2 segment: at most 70 UTF-16 code units (an emoji surrogate pair uses two). Multipart sending is not implemented.

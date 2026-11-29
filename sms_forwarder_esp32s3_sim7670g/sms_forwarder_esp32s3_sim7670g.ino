@@ -45,6 +45,8 @@ static int32_t getReportDateKey(const struct tm& timeinfo) {
          timeinfo.tm_mday;
 }
 
+static bool startupReady = false;
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
@@ -53,7 +55,7 @@ void setup() {
   Serial.println("[INIT] 开始初始化各模块...");
   
   Serial.print("[INIT] 配置管理器: ");
-  initConfig();
+  if (!initConfig()) return;
   Serial.println("✓ 完成");
   initLED();
   setStatusLED("init");
@@ -65,7 +67,10 @@ void setup() {
   Serial.println(batteryOk ? "✓ 完成" : "✗ 失败");
   
   Serial.print("[INIT] SMS存储: ");
-  smsStorage.init();
+  if (!smsStorage.init()) {
+    Serial.println("短信存储不可用，保留文件；请检查存储并重启");
+    return;
+  }
   Serial.println("✓ 完成");
   
   Serial.print("[INIT] SIM7670G模组: ");
@@ -117,10 +122,15 @@ void setup() {
   logManager.addLog(LOG_INFO, "WEB", "Web服务器已启动");
   
   setStatusLED("ready");
+  startupReady = true;
   Serial.println("SMS转发器启动完成");
 }
 
 void loop() {
+  if (!startupReady) {
+    delay(1000);
+    return;
+  }
   // 立即喂狗避免超时
   static bool firstRun = true;
   if (firstRun) {

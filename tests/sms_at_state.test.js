@@ -64,7 +64,7 @@ bool resendCurrentNetworkConfigCommand() { return false; }
 void sendNetworkConfig() {}
 void sendAT(const char* command) { waitingForResponse = true; sim7670g.println(command); }
 String smsReadBuffer, manualCMGLBuffer;
-int scans = 0, accepted = 0, lists = 0, batches = 0, clears = 0;
+int scans = 0, accepted = 0, lists = 0;
 std::vector<int> acceptedIndexes;
 String listResponse;
 void requestSMSFullScan() { scans++; }
@@ -73,10 +73,8 @@ void queueSMSDelete(int index);
 void readSMSByIndex(int index);
 bool validatePduLength(const String&, int) { return true; }
 void storePendingCMTSMS(const String&) {}
-void storeTempSMSFromCMGR(const String&, int index) { accepted++; acceptedIndexes.push_back(index); }
 void handleRawSMSData(const String&, int index) { accepted++; acceptedIndexes.push_back(index); }
-void processBatchedSMS() { batches++; }
-void clearTempSMSStorage() { clears++; }
+void finishMultipartScan() {}
 void processCMGLResponse(const String& response) { lists++; listResponse = response; }
 ${extractFunction(source, 'static bool isLikelyPduPayloadLine(')}
 ${extractFunction(source, 'static bool processSmsUrc(')}
@@ -206,11 +204,11 @@ int main() {
   processLine("+CPMS: \\"SM\\",1,10,\\"SM\\",1,10,\\"SM\\",1,10");
   assert(totalSMSCount == 1 && maxSMSIndex == 10 && !waitingForSMSRead);
   processLine("OK");
-  assert(!waitingForResponse && !waitingForSMSStorageCount && manualCMGRMode && clears == 1);
+  assert(!waitingForResponse && !waitingForSMSStorageCount && manualCMGRMode);
   assert(currentSMSIndex == 0 && sim7670g.commands.back() == "AT+CMGR=0");
   size_t commandCount = sim7670g.commands.size();
   finishMessage();
-  assert(!waitingForSMSRead && !manualCMGRMode && acceptedIndexes.back() == 0 && batches == 1);
+  assert(!waitingForSMSRead && !manualCMGRMode && acceptedIndexes.back() == 0);
   assert(sim7670g.commands.size() == commandCount);
 
   // Sparse zero-based and one-based stores must both retain their last slot.

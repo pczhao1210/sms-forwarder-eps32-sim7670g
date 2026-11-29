@@ -33,7 +33,7 @@ struct SMSRecord {
 
 class SMSStorage {
 public:
-  static void init();
+  static bool init();
   static int saveSMS(const String& sender, const String& content, const String& timestamp, const String& status = SMSStatus::RECEIVED);
   static std::vector<SMSRecord> getAllSMS();
   static bool getSMSAt(size_t index, SMSRecord& recordOut);
@@ -49,7 +49,8 @@ public:
   
 private:
   static int nextId;
-  static void loadFromFile();
+  static bool loadFromFile();
+  static void restoreRecords(JsonDocument& doc);
   static bool saveToFile();
   static std::vector<SMSRecord> smsRecords;
   static bool deleteByIdInternal(int id);

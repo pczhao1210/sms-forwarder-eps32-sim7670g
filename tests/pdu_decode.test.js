@@ -316,7 +316,7 @@ function parsePdu(pduData) {
     if (lo <= 9 && sender.length < senderLen) sender += String(lo);
     if (hi <= 9 && hi !== 0x0F && sender.length < senderLen) sender += String(hi);
   }
-  if ((toa & 0x90) === 0x90) sender = `+${sender}`;
+  if ((toa & 0x70) === 0x10) sender = `+${sender}`;
   info.sender = normalizeSender(sender);
   idx += senderBytes;
 
@@ -374,9 +374,7 @@ function extractContentFromPdu(pduData) {
   if (!info.userDataHex) return '';
   if ((info.dcs & 0x0C) === 0x08) return decodeUCS2BE(info.userDataHex);
   if ((info.dcs & 0x0C) === 0x04) return decode8Bit(info.userDataHex);
-  const sevenBitText = decode7bitWithOffset(info.userDataHex, info.septetCount, info.skipBits);
-  const ucs2Text = decodeUCS2BE(info.userDataHex);
-  return shouldPreferUcs2(sevenBitText, ucs2Text) ? ucs2Text : sevenBitText;
+  return decode7bitWithOffset(info.userDataHex, info.septetCount, info.skipBits);
 }
 
 function assembleConcatPdus(pdus) {
@@ -426,74 +424,6 @@ function splitIntoCodePointParts(text, totalParts) {
     parts.push(codePoints.slice(start, end).join(''));
   }
   return parts;
-}
-
-function countOccurrences(text, token) {
-  let count = 0;
-  let pos = 0;
-  while (true) {
-    const found = text.indexOf(token, pos);
-    if (found < 0) break;
-    count += 1;
-    pos = found + token.length;
-  }
-  return count;
-}
-
-function countUtf8CjkLeadBytes(text) {
-  const bytes = Buffer.from(text, 'utf8');
-  let count = 0;
-  for (const b of bytes) {
-    if (b >= 0xE4 && b <= 0xE9) count += 1;
-  }
-  return count;
-}
-
-function countGsmArtifactChars(text) {
-  const artifacts = ['£','¥','è','é','ù','ì','ò','Ç','Ø','ø','Å','å','Δ','Φ','Γ','Λ','Ω','Π','Ψ','Σ','Θ','Ξ','Æ','æ','ß','É','¤','¡','Ä','Ö','Ñ','Ü','§','¿','ä','ö','ñ','ü','à'];
-  return artifacts.reduce((sum, token) => sum + countOccurrences(text, token), 0);
-}
-
-function countUnicodeReplacementChars(text) {
-  return countOccurrences(text, '�');
-}
-
-function countVisibleUnicodeChars(text) {
-  const bytes = Buffer.from(text, 'utf8');
-  let count = 0;
-  for (const b of bytes) {
-    if ((b >= 32 && b <= 126) || b === 0x0A || b === 0x0D || b === 0x09) count += 1;
-    else if ((b & 0xC0) === 0x80) continue;
-    else if (b >= 0xC2) count += 1;
-  }
-  return count;
-}
-
-function countNonAsciiUnicodeChars(text) {
-  const bytes = Buffer.from(text, 'utf8');
-  let count = 0;
-  for (const b of bytes) {
-    if ((b & 0xC0) === 0x80) continue;
-    if (b >= 0xC2) count += 1;
-  }
-  return count;
-}
-
-function shouldPreferUcs2(sevenBitText, ucs2Text) {
-  if (!ucs2Text) return false;
-  if (!sevenBitText) return true;
-  const sevenCjk = countUtf8CjkLeadBytes(sevenBitText);
-  const ucs2Cjk = countUtf8CjkLeadBytes(ucs2Text);
-  const sevenArtifacts = countGsmArtifactChars(sevenBitText);
-  const ucs2Replacement = countUnicodeReplacementChars(ucs2Text);
-  const sevenReplacement = countUnicodeReplacementChars(sevenBitText);
-  const ucs2Visible = countVisibleUnicodeChars(ucs2Text);
-  const sevenVisible = countVisibleUnicodeChars(sevenBitText);
-  const ucs2NonAscii = countNonAsciiUnicodeChars(ucs2Text);
-  if (ucs2Cjk >= 2 && sevenCjk === 0 && sevenArtifacts >= 4) return true;
-  if (ucs2NonAscii >= 2 && sevenArtifacts >= 4 && ucs2Replacement <= sevenReplacement) return true;
-  if (ucs2Visible >= 6 && sevenArtifacts >= 6 && ucs2Visible > sevenVisible && ucs2Replacement === 0) return true;
-  return false;
 }
 
 const tests = [];
@@ -600,12 +530,8 @@ tests.push(() => {
 });
 
 tests.push(() => {
-  const sevenBitGarbage = 'Πg¥é2Ψc3£ÑΨ3å?7Ψ¥Q';
-  const russian = 'Привет мир';
-  assert(shouldPreferUcs2(sevenBitGarbage, russian) === true, 'fallback should prefer UCS2 for non-Latin readable text');
-  const traditionalChinese = '歡迎來到台灣，請保持聯絡';
-  assert(shouldPreferUcs2(sevenBitGarbage, traditionalChinese) === true, 'fallback should prefer UCS2 for traditional Chinese text');
-  assert(shouldPreferUcs2('Normal ASCII text', 'Normal ASCII text') === false, 'fallback should not switch good ASCII text');
+  const text = 'café été à';
+  assert(extractContentFromPdu(buildSmsDeliverPdu({ sender: '+12345', dcs: 0, text })) === text);
 });
 
 tests.push(() => {

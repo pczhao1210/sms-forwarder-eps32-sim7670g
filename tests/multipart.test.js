@@ -1,134 +1,92 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { extractFunction, runCpp } = require('./host_cpp');
-const source = fs.readFileSync(path.join(__dirname, '../sms_forwarder_esp32s3_sim7670g/src/sms_handler.cpp'), 'utf8');
-const structures = source.slice(source.indexOf('struct LongSMSInfo'), source.indexOf('struct CMTData'));
-const signatures = [
-  'bool isLongSMS(const String& pduData) {',
-  'LongSMSInfo parseLongSMSInfo(const String& pduData) {',
-  'void storeLongSMSFragment(const String& sender, const LongSMSInfo& info, const String& rawContent, int smsIndex) {',
-  'bool needMoreFragments(const String& sender, int refNum, int totalParts) {',
-  'void assembleAndProcessLongSMS(const String& sender, int refNum) {',
-  'void processCompleteLongSMSGroup(const String& sender, int refNum, std::vector<TempSMSData>& fragments) {',
-  'void handleLongSMSFragment(const String& sender, const String& rawContent, int smsIndex) {',
-  'void handleCMTPDU(const String& pduHex) {',
-  'void handleCMTSMS(const String& cmtData) {',
-  'TempSMSData parseTempSMSLine(const String& line) {',
-  'void processSingleCMGLEntry(const String& entry) {',
+const root = path.join(__dirname, '../sms_forwarder_esp32s3_sim7670g/src');
+const source = fs.readFileSync(path.join(root, 'sms_handler.cpp'), 'utf8');
+const functions = [
+  'handleRawSMSData', 'handleReceivedPDU', 'handleCMTPDU', 'handleCMTSMS', 'parseCMTData',
+  'validatePduLength', 'extractRawContent', 'processCMGLResponse', 'processSingleCMGLEntry',
+  'parsePDU', 'isHexPayload', 'normalizeSender', 'getAlphaAddressSeptetCount',
+  'decode7Bit', 'decode7BitWithOffset', 'decode8Bit', 'decodeWindows1252Byte', 'decodeUCS2BE',
+  'decodePduContent', 'appendUtf8CodePoint', 'handleLongSMSFragment', 'admitMultipartGroup', 'finishMultipartScan',
 ];
+const definitions = functions.map(name => {
+  const signature = source.match(new RegExp(`^\\w[^\\n]*?\\b${name}\\([^;\\n]*\\) \\{`, 'm'))[0];
+  return extractFunction(source, signature);
+});
 
 runCpp(`
 #include "SPIFFS.h"
 #include <cassert>
 #include <iostream>
-#include "${path.join(__dirname, '../sms_forwarder_esp32s3_sim7670g/src/input_validation.h')}"
-${structures}
-${extractFunction(source, 'struct CMTData')};
-${source.match(/^static const int NO_SIM_SMS_INDEX = .*;$/m)[0]}
+#include "${path.join(root, 'input_validation.h')}"
+using std::min;
 #define LOGI(...) (void)0
 #define LOGW(...) (void)0
 #define LOGD(...) (void)0
+${source.slice(source.indexOf('struct LongSMSFragment'), source.indexOf('// 全局变量'))}
+${source.match(/^static const int NO_SIM_SMS_INDEX = .*;$/m)[0]}
 std::map<String, std::map<int, std::map<int, LongSMSFragment>>> longSMSBuffer;
-std::map<String, PDUInfo> fixtures;
 bool durable = true;
-int deliveries = 0;
+bool manualCMGRMode = false;
 int scans = 0;
-int deliveredIndex = -2;
-String delivered;
 std::vector<int> deleted;
-std::vector<TempSMSData> stored;
+std::vector<String> delivered;
 unsigned long millis() { return 1; }
 void requestSMSFullScan() { scans++; }
-PDUInfo parsePDU(const String& value) { return fixtures[value]; }
-String decodeUnicodeContent(const String& value) { return value; }
-String decodeUCS2BE(const String& value) { return value; }
-String decode8Bit(const String& value, int) { return value; }
-String decode7BitWithOffset(const String& value, int, int) { return value; }
-CMTData parseCMTData(const String& value) { return {0, value}; }
-void readMoreLongSMSFragments(int) {}
-String extractSender(const String&) { return "sender"; }
-String extractRawContent(const String&) { return "pdu"; }
-void storeTempSMS(const String& sender, const String& content, int index) {
-  stored.push_back({sender, content, index});
-}
 void deleteSMS(int index) { deleted.push_back(index); }
-bool processSingleSMS(const String&, const String& content, int index) {
+bool processSingleSMS(const String& sender, const String& content, int index) {
   if (!durable) return false;
-  deliveries++;
-  delivered = content;
-  deliveredIndex = index;
+  assert(sender == "+12345");
+  delivered.push_back(content);
+  if (index >= 0) deleteSMS(index);
   return true;
 }
-${signatures.map(signature => extractFunction(source, signature)).join('\n')}
+bool validatePduLength(const String&, int);
+${definitions.join('\n')}
 int main() {
-  PDUInfo part{};
-  part.valid = true;
-  part.hasUDH = true;
-  part.ref = 7;
-  part.total = 2;
-  part.seq = 1;
-  fixtures["first"] = part;
-  part.seq = 2;
-  fixtures["second"] = part;
-  std::vector<TempSMSData> batch{{"sender", "first", 3}};
-  processCompleteLongSMSGroup("sender", 7, batch);
-  assert(deliveries == 0 && deleted.empty());
-  auto second = parseLongSMSInfo("second");
-  storeLongSMSFragment("sender", second, "second", 4);
+  const String shortPdu = "000005912143F50000000000000000000AE3B0B9002AD00BA03F";
+  const String base = "004005912143F5000800000000000000080500030702";
+  const String first = base + "010041", second = base + "020042";
   durable = false;
-  assembleAndProcessLongSMS("sender", 7);
-  assert(deliveries == 0 && deleted.empty());
+  processCMGLResponse("+CMGL: 12,0,,25\\n" + shortPdu + "\\nOK\\n");
+  assert(delivered.empty() && deleted.empty());
   durable = true;
-  assembleAndProcessLongSMS("sender", 7);
-  assert(deliveries == 1 && delivered == "firstsecond");
-  assert(deliveredIndex == NO_SIM_SMS_INDEX);
-  assert((deleted == std::vector<int>{3, 4}));
-  assert(longSMSBuffer.empty());
-  assert(!isLongSMS("050003AB0201"));
-  processCompleteLongSMSGroup("sender", 7, batch);
-  part.total = 3;
-  fixtures["conflict"] = part;
-  storeLongSMSFragment("sender", parseLongSMSInfo("conflict"), "conflict", 5);
-  storeLongSMSFragment("sender", second, "second", 4);
-  assembleAndProcessLongSMS("sender", 7);
-  assert(deliveries == 1 && scans > 0);
-  longSMSBuffer.clear();
-  deleted.clear();
-  for (auto& fixture : fixtures) fixture.second.sender = "sender";
-  fixtures["short"] = fixtures["first"];
-  fixtures["short"].hasUDH = false;
-  fixtures["short"].userData = "direct";
-  handleCMTPDU("short");
-  assert(delivered == "direct" && deliveredIndex == NO_SIM_SMS_INDEX && deleted.empty());
-  handleCMTSMS("short");
-  assert(delivered == "direct" && deliveredIndex == NO_SIM_SMS_INDEX && deleted.empty());
-  handleCMTPDU("first");
-  assert(longSMSBuffer["sender"][7][1].smsIndexes.empty());
-  storeLongSMSFragment("sender", parseLongSMSInfo("first"), "first", 0);
-  storeLongSMSFragment("sender", parseLongSMSInfo("first"), "first", 0);
-  assert((longSMSBuffer["sender"][7][1].smsIndexes == std::vector<int>{0}));
-  handleCMTSMS("second");
-  assert(delivered == "firstsecond" && deliveredIndex == NO_SIM_SMS_INDEX);
-  assert(deleted == std::vector<int>{0} && longSMSBuffer.empty());
-  deleted.clear();
-  batch[0].smsIndex = 0;
-  processCompleteLongSMSGroup("sender", 7, batch);
-  assert((longSMSBuffer["sender"][7][1].smsIndexes == std::vector<int>{0}));
-  handleLongSMSFragment("sender", "second", 1);
-  assert((deleted == std::vector<int>{0, 1}));
-  assert(longSMSBuffer.empty());
-  auto parsed = parseTempSMSLine("sender|pdu|0");
-  assert(parsed.sender == "sender" && parsed.rawContent == "pdu" && parsed.smsIndex == 0);
+  processCMGLResponse("+CMGL: 12,0,,25\\n" + shortPdu + "\\nOK\\n");
+  assert((delivered == std::vector<String>{"café été à"}) && deleted == std::vector<int>{12});
+  handleCMTPDU(shortPdu);
+  assert(delivered.size() == 2 && delivered.back() == "café été à" && deleted.size() == 1);
   for (const char* invalid : {"", "-1", "bad", "0x", "2147483648"}) {
-    assert(parseTempSMSLine(String("sender|pdu|") + invalid).sender.isEmpty());
+    processSingleCMGLEntry(String("+CMGL: ") + invalid + ",0,,25\\n" + shortPdu);
   }
-  processSingleCMGLEntry("+CMGL: 0,0,,20\\npdu\\n");
-  processSingleCMGLEntry("+CMGL:0,0,,20\\npdu\\n");
-  assert(stored.size() == 2 && stored[0].smsIndex == 0 && stored[1].smsIndex == 0);
-  for (const char* invalid : {"", "-1", "bad", "0x", "2147483648"}) {
-    processSingleCMGLEntry(String("+CMGL: ") + invalid + ",0,,20\\npdu\\n");
-  }
-  assert(stored.size() == 2);
-  std::cout << "Multipart receive tests passed (production C++).\\n";
+  handleRawSMSData("+CMGR: 0,,25\\n" + shortPdu.substring(0, shortPdu.length() - 2), 1);
+  assert(scans == 6 && deleted.size() == 1);
+
+  deleted.clear();
+  handleCMTPDU(first);
+  handleRawSMSData("+CMGR: 0,,24\\n" + first, 0);
+  handleRawSMSData("+CMGR: 0,,24\\n" + first, 0);
+  assert(deleted.empty() && delivered.size() == 2);
+  durable = false;
+  handleCMTSMS("+CMT: ,24\\n" + second);
+  assert(deleted.empty() && delivered.size() == 2);
+  durable = true;
+  handleCMTPDU(second);
+  assert(delivered.size() == 3 && delivered.back() == "AB" && deleted == std::vector<int>{0});
+  assert(longSMSBuffer.empty());
+
+  deleted.clear();
+  processSingleCMGLEntry("+CMGL:12,0,,24\\n" + second);
+  handleRawSMSData("+CMGR: 0,,24\\n" + first, 3);
+  assert(delivered.size() == 4 && delivered.back() == "AB");
+  assert((deleted == std::vector<int>{3, 12}));
+  manualCMGRMode = true;
+  handleRawSMSData("+CMGR: 0,,24\\n" + first, 3);
+  handleCMTPDU(second);
+  handleRawSMSData("+CMGR: 0,,24\\n" + base + "010043", 4);
+  manualCMGRMode = false;
+  finishMultipartScan();
+  assert(delivered.size() == 4 && scans == 7);
+  std::cout << "Indexed and direct PDU receive tests passed (production C++).\\n";
 }
 `);
