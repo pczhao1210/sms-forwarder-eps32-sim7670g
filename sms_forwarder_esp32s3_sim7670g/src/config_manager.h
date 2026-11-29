@@ -6,25 +6,7 @@
 #include "network_policy.h"
 #include "http_policy.h"
 
-struct Config {
-  String lang;
-
-  struct {
-    int timezoneOffsetMinutes;
-  } time;
-
-  struct {
-    String ssid;
-    String password;
-    bool useCustomDns;
-    bool forceStaticDns;
-    String staticIp;
-    String staticGateway;
-    String staticSubnet;
-    String dns1;
-    String dns2;
-  } wifi;
-  
+struct NotificationSettings {
   struct {
     bool enabled;
     String key;
@@ -64,6 +46,30 @@ struct Config {
     String privateCaHost;
     uint16_t handshakeTimeoutSeconds = kDefaultTlsHandshakeTimeoutSeconds;
   } tls;
+
+  struct {
+    int timeout;
+  } watchdog;
+};
+
+struct Config : NotificationSettings {
+  String lang;
+
+  struct {
+    int timezoneOffsetMinutes;
+  } time;
+
+  struct {
+    String ssid;
+    String password;
+    bool useCustomDns;
+    bool forceStaticDns;
+    String staticIp;
+    String staticGateway;
+    String staticSubnet;
+    String dns1;
+    String dns2;
+  } wifi;
   
   struct {
     int lowThreshold;
@@ -101,8 +107,6 @@ struct Config {
     int dataPolicy;      // 移动数据策略: 0=始终禁用, 1=仅非漫游启用, 2=始终启用
   } network;
   
-
-  
   struct {
     bool whitelistEnabled;
     bool keywordFilterEnabled;
@@ -119,10 +123,6 @@ struct Config {
   struct {
     bool atCommandEcho;
   } debug;
-
-  struct {
-    int timeout;
-  } watchdog;
 
   struct {
     bool enabled;

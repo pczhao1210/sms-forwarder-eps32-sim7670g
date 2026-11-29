@@ -308,6 +308,7 @@ void initWebServer() {
   server.on("/api/debug/network", HTTP_POST, AUTH_WRAP(handleDebugNetwork));
   server.on("/api/debug/notification", HTTP_POST, AUTH_WRAP(handleDebugNotification));
   server.on("/api/debug/time", HTTP_POST, AUTH_WRAP(handleDebugTimeSync));
+  server.on("/api/debug/time", HTTP_GET, AUTH_WRAP(handleDebugTimeSyncStatus));
   server.on("/api/debug/echo", HTTP_POST, AUTH_WRAP(handleDebugEcho));
   server.on("/api/debug/led", HTTP_POST, AUTH_WRAP(handleDebugLED));
   server.on("/api/config/wifi", HTTP_POST, AUTH_WRAP(handleSetConfig));
@@ -448,21 +449,26 @@ void handleDebugTimeSync() {
     server.send(409, "application/json", "{\"success\":false,\"error\":\"modem_job_busy\"}");
     return;
   }
+  const auto& previous = getManualTimeSyncResult();
+  if (previous.id && !previous.complete) {
+    server.send(409, "application/json", "{\"success\":false,\"error\":\"time_sync_busy\"}");
+    return;
+  }
   LOGI("TIME", "time_sync_manual_start");
 
-  bool ntpOk = false;
-  bool modemOk = false;
-  if (WiFi.status() == WL_CONNECTED) {
-    ntpOk = initTimeSync();
+  if (server.arg("async") == "1") {
+    DynamicJsonDocument doc(128);
+    doc["id"] = startManualTimeSync();
+    doc["complete"] = false;
+    sendJsonDocument(202, doc);
+    return;
   }
-  if (!ntpOk) {
-    modemOk = syncTimeFromModem();
-  }
-  bool ok = ntpOk || modemOk;
-  String source = ntpOk ? "ntp" : (modemOk ? "modem" : "none");
+
+  bool ok = WiFi.status() == WL_CONNECTED ? initTimeSync() : syncTimeFromModem();
+  const char* source = ok ? getTimeSyncSource() : "none";
 
   if (ok) {
-    LOGI("TIME", "time_sync_manual_ok", source.c_str());
+    LOGI("TIME", "time_sync_manual_ok", source);
   } else {
     LOGW("TIME", "time_sync_manual_fail");
   }
@@ -470,6 +476,26 @@ void handleDebugTimeSync() {
   DynamicJsonDocument doc(256);
   doc["success"] = ok;
   doc["source"] = source;
+  sendJsonDocument(200, doc);
+}
+
+void handleDebugTimeSyncStatus() {
+  touchActivity();
+  int id = 0;
+  if (!readRequiredId(id)) return;
+  const auto& result = getManualTimeSyncResult();
+  if (result.id != id) {
+    server.send(404, "application/json", "{\"success\":false,\"error\":\"job_not_found\"}");
+    return;
+  }
+  DynamicJsonDocument doc(256);
+  doc["id"] = id;
+  doc["complete"] = result.complete;
+  if (result.complete) {
+    doc["success"] = result.source != "none";
+    doc["source"] = result.source;
+  }
+  server.sendHeader("Cache-Control", "no-store");
   sendJsonDocument(200, doc);
 }
 
@@ -1112,7 +1138,7 @@ void handleForwardSMS() {
     return;
   }
   retryManager.cancelRetry(smsId);
-  bool queued = notificationManager.forwardSMS(sms.sender, sms.content, false, smsId, true);
+  bool queued = notificationManager.forwardSMS(sms.sender, sms.content, 0, smsId, true);
   if (queued) {
     LOGI("WEB", "web_sms_forward_success", id.c_str());
     server.send(200, "application/json", "{\"success\":true}");

@@ -11,6 +11,7 @@ runCpp(`
 #include <iostream>
 #include <map>
 #include "${path.join(root, 'at_response.h')}"
+#include "${path.join(root, 'network_policy.h')}"
 #define LOGD(...) ((void)0)
 #define LOGI(...) ((void)0)
 enum { SIM_STATE_IDLE, SIM_STATE_READY };
@@ -33,6 +34,7 @@ ${extractFunction(source, 'static String extractDigits(')}
 ${extractFunction(source, 'static String extractImsiFromResponse(')}
 ${extractFunction(source, 'static String extractHomeOperatorCodeFromImsi(')}
 ${extractFunction(source, 'static bool parseRegStatFromResponse(')}
+${extractFunction(source, 'static bool isRegisteredStat(')}
 ${extractFunction(source, 'static bool queryStatusResponse(')}
 ${extractFunction(source, 'void SystemStatusManager::initStatus()')}
 ${extractFunction(source, 'SystemStatus SystemStatusManager::getStatus()')}
@@ -61,6 +63,19 @@ int main() {
   assert(status.signalStrength == -73 && status.networkConnected && status.epsRegistered && !status.csRegistered);
   assert(status.isRoaming && status.dataAttached && status.homeOperatorCode == "23410");
   assert(status.operatorCode == "23410" && status.networkType == "4G");
+  responses["AT+CEREG?"] = "+CEREG: 2,0\\r\\nOK\\r\\n";
+  responses["AT+CREG?"] = "+CREG: 2,5\\r\\nOK\\r\\n";
+  SystemStatusManager::refreshAllStatus();
+  status = SystemStatusManager::getStatus();
+  assert(status.csRegistered && !status.epsRegistered && status.isRoaming);
+  assert(!dataPolicyAllowsActivation(DATA_POLICY_ROAMING_ONLY, status.networkConnected, status.isRoaming, true, false));
+  responses["AT+CEREG?"] = "+CEREG: 2,1\\r\\nOK\\r\\n";
+  responses["AT+CREG?"] = "ERROR\\r\\n";
+  SystemStatusManager::refreshAllStatus();
+  assert(SystemStatusManager::getStatus().isRoaming);
+  responses["AT+CREG?"] = "+CREG: 2,1\\r\\nOK\\r\\n";
+  SystemStatusManager::refreshAllStatus();
+  assert(!SystemStatusManager::getStatus().isRoaming);
   responses["AT+CSQ"] = "+CSQ: 0,0\\r\\nERROR\\r\\n";
   responses["AT+CEREG?"] = "+CEREG: 2,0\\r\\nERROR\\r\\n";
   responses["AT+CREG?"] = "ERROR\\r\\n";
@@ -68,7 +83,7 @@ int main() {
   responses["AT+COPS?"] = "+COPS: 0,2,\\"46000\\",0\\r\\nERROR\\r\\n";
   SystemStatusManager::refreshAllStatus();
   status = SystemStatusManager::getStatus();
-  assert(status.signalStrength == -73 && status.epsRegistered && status.isRoaming && status.dataAttached);
+  assert(status.signalStrength == -73 && status.epsRegistered && !status.isRoaming && status.dataAttached);
   assert(status.operatorCode == "23410" && status.networkType == "4G");
   const auto count = commands.size();
   busy = true;

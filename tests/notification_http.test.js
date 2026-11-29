@@ -120,7 +120,7 @@ struct {
     ++feeds;
   }
 } watchdogManager;
-struct Config {
+struct NotificationSettings {
   struct { String privateCaHost; uint16_t handshakeTimeoutSeconds = 5; } tls;
   struct { int timeout = 30; } watchdog;
 } config;
@@ -257,7 +257,7 @@ public:
   }
 };
 struct NotificationManager {
-  static bool sendHTTPRequest(const String&, const String&, const String&, NotificationProvider, const Config&);
+  static bool sendHTTPRequest(const String&, const String&, const String&, NotificationProvider, const NotificationSettings&);
 };
 ${extractFunction(source, 'static const char* notificationProviderName(')}
 ${extractFunction(source, 'static void appendNotificationProviderStatus(')}

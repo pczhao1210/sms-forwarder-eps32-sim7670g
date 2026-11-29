@@ -105,13 +105,7 @@ void RetryManager::processRetries() {
       continue;
     }
     int nextAttempt = it->retryCount + 1;
-    if (!smsStorage.updateSMSStatus(it->smsId, SMSStatus::RETRYING, getTimestampMsString(), "", nextAttempt)) {
-      it->nextRetry = millisDeadlineAfter(now, 5000UL);
-      ++it;
-      continue;
-    }
-    if (!notificationManager.forwardSMS(it->sender, it->content, true, it->smsId, false)) {
-      smsStorage.updateSMSStatus(it->smsId, SMSStatus::RETRY_SCHEDULED, "", "queue_full", it->retryCount);
+    if (!notificationManager.forwardSMS(it->sender, it->content, nextAttempt, it->smsId, false)) {
       it->nextRetry = millisDeadlineAfter(now, 5000UL);
       ++it;
       continue;

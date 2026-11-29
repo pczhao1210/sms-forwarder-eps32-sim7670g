@@ -117,6 +117,8 @@ struct SystemStatus {
   bool networkConnected = false;
   bool csRegistered = false;
   bool epsRegistered = false;
+  bool csRoaming = false;
+  bool epsRoaming = false;
   bool dataAttached = false;
   String operatorName = "Unknown";
   String operatorCode = "Unknown";
@@ -126,6 +128,11 @@ struct SystemStatus {
   bool isRoaming = false;
   unsigned long lastUpdate = 0;
   bool initialized = false;
+
+  void clearRegistration() {
+    csRegistered = epsRegistered = networkConnected = false;
+    csRoaming = epsRoaming = isRoaming = false;
+  }
 };
 
 class SystemStatusManager {

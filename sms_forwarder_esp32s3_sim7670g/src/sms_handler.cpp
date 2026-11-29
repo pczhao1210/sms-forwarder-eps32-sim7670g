@@ -432,7 +432,7 @@ bool processSingleSMS(const String& sender, const String& content, int smsIndex)
     String contentSummary = "len=";
     contentSummary += String(content.length());
     LOGI("SMS", "sms_received_log", timestamp.c_str(), sender.c_str(), contentSummary.c_str());
-    notificationManager.forwardSMS(sender, content, false, recordId, false);
+    notificationManager.forwardSMS(sender, content, 0, recordId, false);
   }
 
   if (smsIndex >= 0) deleteSMS(smsIndex);

@@ -20,6 +20,7 @@ void handleDebugWiFi();
 void handleDebugNetwork();
 void handleDebugNotification();
 void handleDebugTimeSync();
+void handleDebugTimeSyncStatus();
 void handleGetVersion();
 void handleGetStatistics();
 void handleResetStatistics();

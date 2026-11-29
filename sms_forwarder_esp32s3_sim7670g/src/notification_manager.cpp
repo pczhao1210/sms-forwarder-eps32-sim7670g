@@ -30,8 +30,8 @@ struct NotificationJob {
   String sender;
   String content;
   String title;
-  std::shared_ptr<const Config> settings;
-  bool isRetry = false;
+  std::shared_ptr<const NotificationSettings> settings;
+  unsigned retryAttempt = 0;
   int smsId = 0;
   bool manual = false;
   NotificationKind kind = NotificationKind::Sms;
@@ -68,6 +68,7 @@ NotificationKind notificationWorkerKind = NotificationKind::System;
 int32_t notificationWorkerReportDate = 0;
 NotificationTestResult latestNotificationTest;
 const size_t kMaxPendingNotificationJobs = 12;
+size_t reservedRetrySlots = 0;
 
 static bool isSystemNotificationActive(NotificationKind kind, int32_t reportDate) {
   if (!notificationQueueMutex) return false;
@@ -109,7 +110,16 @@ static bool enqueueNotificationJob(const NotificationJob& job) {
     return false;
   }
 
-  bool accepted = pendingNotificationJobs.size() < kMaxPendingNotificationJobs;
+  bool accepted = pendingNotificationJobs.size() + reservedRetrySlots < kMaxPendingNotificationJobs;
+  if (accepted && job.retryAttempt > 0) {
+    // Reserve capacity but keep the job invisible to the worker during the flash commit.
+    ++reservedRetrySlots;
+    xSemaphoreGive(notificationQueueMutex);
+    accepted = smsStorage.updateSMSStatus(job.smsId, SMSStatus::RETRYING, getTimestampMsString(), "", job.retryAttempt);
+    if (!accepted) LOGE("RETRY", "retry_commit_failed", String(job.smsId).c_str());
+    xSemaphoreTake(notificationQueueMutex, portMAX_DELAY);
+    --reservedRetrySlots;
+  }
   if (accepted) {
     pendingNotificationJobs.push_back(job);
   }
@@ -132,7 +142,7 @@ static bool isNotificationJobCanceled(int smsId) {
 static NotificationResult executeNotificationJob(const NotificationJob& job) {
   NotificationResult result;
   result.job = job;
-  const Config& config = *job.settings;
+  const NotificationSettings& config = *job.settings;
 
   auto stopIfCanceled = [&]() {
     result.canceled = isNotificationJobCanceled(job.smsId);
@@ -143,7 +153,7 @@ static NotificationResult executeNotificationJob(const NotificationJob& job) {
 
   watchdogManager.feedWatchdog();
 
-  if (job.isRetry) {
+  if (job.retryAttempt > 0) {
     LOGI("SMS", "sms_forward_prepare_retry", job.sender.c_str());
   } else {
     LOGI("SMS", "sms_forward_prepare", job.sender.c_str());
@@ -279,7 +289,7 @@ static bool finalizeNotificationResult(const NotificationResult& result) {
     }
   }
   if (result.job.smsId > 0 && smsStorage.getSMSById(result.job.smsId).id == 0) return true;
-  if (result.job.isRetry) {
+  if (result.job.retryAttempt > 0) {
     if (!retryManager.handleRetryResult(result.job.smsId, result.job.sender, result.job.content, result.success)) return false;
   } else if (result.success) {
     if (result.job.smsId > 0) {
@@ -322,7 +332,7 @@ bool NotificationManager::startTest(const String& message, uint32_t& jobId) {
   uint32_t nextId = latestNotificationTest.id + 1;
   if (nextId == 0) nextId = 1;
   latestNotificationTest = {nextId, false, 0, 0};
-  if (!forwardSMS(i18nGet("web_test_title"), message, false, 0, false, NotificationKind::Test)) {
+  if (!forwardSMS(i18nGet("web_test_title"), message, 0, 0, false, NotificationKind::Test)) {
     latestNotificationTest.complete = true;
     return false;
   }
@@ -339,7 +349,8 @@ bool NotificationManager::getTestResult(uint32_t jobId, NotificationTestResult& 
 bool NotificationManager::hasPendingWork() {
   if (!notificationQueueMutex) return false;
   if (xSemaphoreTake(notificationQueueMutex, portMAX_DELAY) != pdTRUE) return true;
-  const bool pending = notificationWorkerBusy || !pendingNotificationJobs.empty();
+  const bool pending = notificationWorkerBusy || reservedRetrySlots != 0 ||
+                       !pendingNotificationJobs.empty() || !completedNotificationJobs.empty();
   xSemaphoreGive(notificationQueueMutex);
   return pending;
 }
@@ -448,7 +459,7 @@ void NotificationManager::processQueue() {
   }
 }
 
-bool NotificationManager::sendToBark(const String& title, const String& content, const Config& config) {
+bool NotificationManager::sendToBark(const String& title, const String& content, const NotificationSettings& config) {
   if (!config.bark.enabled || config.bark.key.isEmpty()) return false;
   
   String url = config.bark.url + "/" + config.bark.key + "/" + urlEncode(title) + "/" + urlEncode(content);
@@ -466,7 +477,7 @@ bool NotificationManager::sendToBark(const String& title, const String& content,
   return success;
 }
 
-bool NotificationManager::sendToServerChan(const String& title, const String& content, const Config& config) {
+bool NotificationManager::sendToServerChan(const String& title, const String& content, const NotificationSettings& config) {
   if (!config.serverChan.enabled || config.serverChan.key.isEmpty()) return false;
   
   String url = config.serverChan.url + "/" + config.serverChan.key + ".send";
@@ -485,7 +496,7 @@ bool NotificationManager::sendToServerChan(const String& title, const String& co
   return success;
 }
 
-bool NotificationManager::sendToTelegram(const String& title, const String& content, const Config& config) {
+bool NotificationManager::sendToTelegram(const String& title, const String& content, const NotificationSettings& config) {
   if (!config.telegram.enabled || config.telegram.token.isEmpty() || config.telegram.chatId.isEmpty()) return false;
   
   String url = normalizedBaseUrl(config.telegram.url, "https://api.telegram.org") + "/bot" + config.telegram.token + "/sendMessage";
@@ -494,21 +505,21 @@ bool NotificationManager::sendToTelegram(const String& title, const String& cont
   return sendHTTPRequest(url, payload, "application/x-www-form-urlencoded", NotificationProvider::Telegram, config);
 }
 
-bool NotificationManager::sendToDingTalk(const String& title, const String& content, const Config& config) {
+bool NotificationManager::sendToDingTalk(const String& title, const String& content, const NotificationSettings& config) {
   if (!config.dingtalk.enabled || config.dingtalk.webhook.isEmpty()) return false;
   
   String payload = createJsonPayload(title, content, NotificationProvider::DingTalk);
   return !payload.isEmpty() && sendHTTPRequest(config.dingtalk.webhook, payload, "application/json", NotificationProvider::DingTalk, config);
 }
 
-bool NotificationManager::sendToFeishu(const String& title, const String& content, const Config& config) {
+bool NotificationManager::sendToFeishu(const String& title, const String& content, const NotificationSettings& config) {
   if (!config.feishu.enabled || config.feishu.webhook.isEmpty()) return false;
   
   String payload = createJsonPayload(title, content);
   return !payload.isEmpty() && sendHTTPRequest(config.feishu.webhook, payload, "application/json", NotificationProvider::Feishu, config);
 }
 
-bool NotificationManager::sendToCustom(const String& title, const String& content, const Config& config) {
+bool NotificationManager::sendToCustom(const String& title, const String& content, const NotificationSettings& config) {
   if (!config.custom.enabled || config.custom.url.isEmpty()) return false;
   
   String payload = "title=" + urlEncode(title) + "&content=" + urlEncode(content);
@@ -518,7 +529,7 @@ bool NotificationManager::sendToCustom(const String& title, const String& conten
   return sendHTTPRequest(config.custom.url, payload, "application/x-www-form-urlencoded", NotificationProvider::Custom, config);
 }
 
-bool NotificationManager::forwardSMS(const String& sender, const String& content, bool isRetry, int smsId, bool manual,
+bool NotificationManager::forwardSMS(const String& sender, const String& content, unsigned retryAttempt, int smsId, bool manual,
                                      NotificationKind kind, int32_t reportDate) {
   sleepManager.updateActivity();
   if (smsId > 0 && isSMSActive(smsId)) return false;
@@ -526,7 +537,7 @@ bool NotificationManager::forwardSMS(const String& sender, const String& content
   if (kind != NotificationKind::Sms && kind != NotificationKind::System && kind != NotificationKind::Test &&
       isSystemNotificationActive(kind, reportDate)) return true;
   if (!ensureWorkerReady()) {
-    if (!isRetry && smsId > 0) retryManager.scheduleRetry(smsId, sender, content);
+    if (!retryAttempt && smsId > 0) retryManager.scheduleRetry(smsId, sender, content);
     return false;
   }
 
@@ -534,8 +545,8 @@ bool NotificationManager::forwardSMS(const String& sender, const String& content
   job.sender = sender;
   job.content = content;
   job.title = i18nFormat("sms_forward_title", sender.c_str());
-  job.settings = std::make_shared<const Config>(config);
-  job.isRetry = isRetry;
+  job.settings = std::make_shared<const NotificationSettings>(config);
+  job.retryAttempt = retryAttempt;
   job.smsId = smsId;
   job.manual = manual;
   job.kind = kind;
@@ -547,10 +558,10 @@ bool NotificationManager::forwardSMS(const String& sender, const String& content
     return true;
   }
 
-  if (!isRetry && smsId > 0) {
+  if (!retryAttempt && smsId > 0) {
     smsStorage.updateSMSStatus(smsId, SMSStatus::RETRY_SCHEDULED, getTimestampMsString(), "queue_full", -1);
     retryManager.scheduleRetry(smsId, sender, content);
-  } else if (!isRetry) {
+  } else if (!retryAttempt) {
     LOGW("PUSH", "notify_queue_full_drop");
   }
 
@@ -584,7 +595,7 @@ static void appendNotificationProviderStatus(String& details, JsonVariantConst b
   }
 }
 
-bool NotificationManager::sendHTTPRequest(const String& url, const String& payload, const String& contentType, NotificationProvider provider, const Config& config) {
+bool NotificationManager::sendHTTPRequest(const String& url, const String& payload, const String& contentType, NotificationProvider provider, const NotificationSettings& config) {
   const uint32_t startedAt = millis();
   HttpEndpoint endpoint;
   int httpCode = 0;

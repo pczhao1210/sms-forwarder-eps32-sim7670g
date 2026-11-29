@@ -17,19 +17,19 @@ public:
   static bool hasPendingWork();
   static bool startTest(const String& message, uint32_t& jobId);
   static bool getTestResult(uint32_t jobId, NotificationTestResult& result);
-  static bool sendToBark(const String& title, const String& content, const Config& settings = config);
-  static bool sendToServerChan(const String& title, const String& content, const Config& settings = config);
-  static bool sendToTelegram(const String& title, const String& content, const Config& settings = config);
-  static bool sendToDingTalk(const String& title, const String& content, const Config& settings = config);
-  static bool sendToFeishu(const String& title, const String& content, const Config& settings = config);
-  static bool sendToCustom(const String& title, const String& content, const Config& settings = config);
+  static bool sendToBark(const String& title, const String& content, const NotificationSettings& settings = config);
+  static bool sendToServerChan(const String& title, const String& content, const NotificationSettings& settings = config);
+  static bool sendToTelegram(const String& title, const String& content, const NotificationSettings& settings = config);
+  static bool sendToDingTalk(const String& title, const String& content, const NotificationSettings& settings = config);
+  static bool sendToFeishu(const String& title, const String& content, const NotificationSettings& settings = config);
+  static bool sendToCustom(const String& title, const String& content, const NotificationSettings& settings = config);
   
-  static bool forwardSMS(const String& sender, const String& content, bool isRetry = false, int smsId = 0, bool manual = false,
+  static bool forwardSMS(const String& sender, const String& content, unsigned retryAttempt = 0, int smsId = 0, bool manual = false,
                          NotificationKind kind = NotificationKind::Sms, int32_t reportDate = 0);
   
 private:
   static bool ensureWorkerReady();
-  static bool sendHTTPRequest(const String& url, const String& payload = "", const String& contentType = "application/x-www-form-urlencoded", NotificationProvider provider = NotificationProvider::Custom, const Config& settings = config);
+  static bool sendHTTPRequest(const String& url, const String& payload = "", const String& contentType = "application/x-www-form-urlencoded", NotificationProvider provider = NotificationProvider::Custom, const NotificationSettings& settings = config);
   static String urlEncode(const String& str);
   static String createJsonPayload(const String& title, const String& content, NotificationProvider provider = NotificationProvider::Feishu);
 };

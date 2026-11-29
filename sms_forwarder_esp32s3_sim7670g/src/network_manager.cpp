@@ -230,7 +230,7 @@ bool SMSNetworkManager::sendRoamingAlert(const NetworkInfo& network) {
   message += "\n";
   message += i18nFormat("roam_alert_footer");
   
-  return notificationManager.forwardSMS(i18nFormat("roam_alert_title"), message, false, 0, false, NotificationKind::RoamingAlert);
+  return notificationManager.forwardSMS(i18nFormat("roam_alert_title"), message, 0, 0, false, NotificationKind::RoamingAlert);
 }
 
 bool SMSNetworkManager::setDataConnection(bool enable) {

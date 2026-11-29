@@ -607,7 +607,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 <button class="btn" onclick="diagnoseWiFi()" data-i18n="diag_wifi_btn">诊断WiFi</button>
                 <button class="btn" onclick="diagnoseNetwork()" data-i18n="diag_net_btn">网络诊断</button>
                 <button class="btn" onclick="checkSystem()" data-i18n="system_check_btn">系统检查</button>
-                <button class="btn" onclick="syncTimeNow()" data-i18n="time_sync_btn">手动对时</button>
+                <button class="btn" id="timeSyncBtn" onclick="syncTimeNow()" data-i18n="time_sync_btn">手动对时</button>
                 <button class="btn btn-success" onclick="checkSMS()" data-i18n="sms_manual_check_btn">手动查询短信</button>
                 <button class="btn" onclick="testLEDHardware()" data-i18n="led_test_hw_btn">LED硬件测试</button>
                 <button class="btn" onclick="testLEDStates()" data-i18n="led_test_states_btn">LED状态测试</button>
@@ -885,6 +885,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 logs_all_loaded: '已显示全部{0}条匹配日志',
                 logs_empty: '暂无日志',
                 logs_load_error: '加载日志失败: {0}',
+                invalid_response: '设备返回了无效响应',
                 http_status_error: '网络请求失败: {0}',
                 json_parse_error: 'JSON格式错误: {0}',
                 logs_clear_confirm: '确定要清空所有日志吗？',
@@ -1223,6 +1224,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 logs_all_loaded: 'Showing all {0} matched logs',
                 logs_empty: 'No logs',
                 logs_load_error: 'Failed to load logs: {0}',
+                invalid_response: 'Invalid response from device',
                 http_status_error: 'Request failed: {0}',
                 json_parse_error: 'JSON parse error: {0}',
                 logs_clear_confirm: 'Clear all logs?',
@@ -1422,47 +1424,35 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             if (!response.ok) {
                 throw new Error(tFmt('http_status_error', response.status));
             }
-            const text = await response.text();
-            try {
-                const data = JSON.parse(text);
-                if (data && data.error) {
-                    throw new Error(data.error);
-                }
-                return data;
-            } catch (e) {
-                console.error('JSON解析错误:', e);
-                console.error('响应内容:', text.substring(0, 1000));
-                throw new Error(tFmt('json_parse_error', e.message));
+            const data = await response.json();
+            if (data && data.error) throw new Error(data.error);
+            if (!data || !Array.isArray(data.logs) || typeof data.hasMore !== 'boolean' ||
+                (data.hasMore && (data.logs.length === 0 || data.offset !== offset))) {
+                throw new Error(t('invalid_response'));
             }
+            return data;
         }
 
         async function loadLogsPage(options) {
             const opts = options || {};
             const reset = opts.reset !== false;
             const statusMessage = opts.statusMessage || (reset ? t('logs_loading') : t('logs_loading_more'));
-            if (logsRequestInFlight) return;
+            if (logsRequestInFlight) return false;
 
             const container = document.getElementById('logsContainer');
             const previousScrollHeight = container ? container.scrollHeight : 0;
             const previousScrollTop = container ? container.scrollTop : 0;
 
             logsRequestInFlight = true;
-            if (reset) {
-                logsOffset = 0;
-                logsHasMore = false;
-                logsEntries = [];
-                logsMatchedTotal = 0;
-                logsTotal = 0;
-                if (container) {
-                    container.innerHTML = '<div class="log-entry">' + t('logs_loading') + '</div>';
-                }
+            if (reset && container && !logsEntries.length) {
+                container.textContent = t('logs_loading');
             }
             setLogsStatus(statusMessage);
             updateLogsButtons();
 
             try {
                 const data = await fetchLogsPage(reset ? 0 : logsOffset, LOGS_PAGE_SIZE);
-                const pageLogs = Array.isArray(data.logs) ? data.logs : [];
+                const pageLogs = data.logs;
                 if (reset) {
                     logsEntries = pageLogs;
                 } else if (pageLogs.length > 0) {
@@ -1474,12 +1464,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 logsOffset = (typeof data.offset === 'number' ? data.offset : (reset ? 0 : logsOffset)) + pageLogs.length;
                 logsHasMore = !!data.hasMore;
                 renderLogs(!reset, previousScrollHeight, previousScrollTop);
+                return true;
             } catch (err) {
                 console.error('日志加载错误:', err);
-                if (container) {
-                    container.innerHTML = '<div class="log-entry log-error">' + tFmt('logs_load_error', err.message) + '</div>';
-                }
-                setLogsStatus('');
+                if (reset && container && !logsEntries.length) container.textContent = '';
+                setLogsStatus(tFmt('logs_load_error', err.message));
+                return false;
             } finally {
                 logsRequestInFlight = false;
                 updateLogsButtons();
@@ -2139,10 +2129,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         async function loadAllLogs() {
             if (logsRequestInFlight) return;
             if (logsEntries.length === 0) {
-                await loadLogsPage({ reset: true, statusMessage: t('logs_loading_all') });
+                if (!await loadLogsPage({ reset: true, statusMessage: t('logs_loading_all') })) return;
             }
             while (logsHasMore) {
-                await loadLogsPage({ reset: false, statusMessage: t('logs_loading_all') });
+                if (!await loadLogsPage({ reset: false, statusMessage: t('logs_loading_all') })) return;
             }
         }
 
@@ -2176,20 +2166,40 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 .catch(err => alert(tFmt('notify_test_fail', err)));
         }
 
-        function syncTimeNow() {
-            fetch('/api/debug/time', { method: 'POST' })
-                .then(response => response.json())
-                .then(data => {
-                    if (data && data.success) {
-                        let sourceKey = 'time_sync_source_none';
-                        if (data.source === 'ntp') sourceKey = 'time_sync_source_ntp';
-                        if (data.source === 'modem') sourceKey = 'time_sync_source_modem';
-                        alert(tFmt('time_sync_ok', t(sourceKey)));
-                    } else {
-                        alert(t('time_sync_fail'));
-                    }
-                })
-                .catch(err => alert(tFmt('time_sync_fail_detail', err)));
+        async function fetchDebugJson(url, options) {
+            const response = await fetch(url, options);
+            const data = await response.json();
+            if (!response.ok || (data && data.error)) {
+                throw new Error((data && data.error) || tFmt('http_status_error', response.status));
+            }
+            if (!data || typeof data !== 'object') throw new Error(t('invalid_response'));
+            return data;
+        }
+
+        async function syncTimeNow() {
+            const button = document.getElementById('timeSyncBtn');
+            if (button.disabled) return;
+            button.disabled = true;
+            try {
+                const job = await fetchDebugJson('/api/debug/time?async=1', { method: 'POST' });
+                if (job.complete !== false || !Number.isSafeInteger(job.id) || job.id <= 0) throw new Error(t('invalid_response'));
+                let result;
+                do {
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    result = await fetchDebugJson('/api/debug/time?id=' + job.id);
+                    if (result.id !== job.id || typeof result.complete !== 'boolean') throw new Error(t('invalid_response'));
+                } while (!result.complete);
+                if (result.success === false) {
+                    alert(t('time_sync_fail'));
+                    return;
+                }
+                if (result.success !== true || (result.source !== 'ntp' && result.source !== 'modem')) throw new Error(t('invalid_response'));
+                alert(tFmt('time_sync_ok', t('time_sync_source_' + result.source)));
+            } catch (err) {
+                alert(tFmt('time_sync_fail_detail', err.message));
+            } finally {
+                button.disabled = false;
+            }
         }
         
         function toggleATEcho() {
@@ -2213,21 +2223,23 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         function sendATCommand() {
             const command = document.getElementById('atCommand').value;
             const safeCommand = escapeHtml(command);
-            fetch('/api/debug/at', {
+            return fetchDebugJson('/api/debug/at', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ command: command })
             })
-            .then(response => response.json())
             .then(data => {
-                if (data.queued && data.jobId) {
+                if (data.success === false) throw new Error(t('invalid_response'));
+                if (data.queued === true) {
+                    if (data.success !== true || !Number.isSafeInteger(data.jobId) || data.jobId <= 0) throw new Error(t('invalid_response'));
                     document.getElementById('atResponse').innerHTML =
                         '<div class="log-entry">' + t('at_command_label') + safeCommand + '</div>' +
                         '<div class="log-entry log-info">' + t('at_queued_label') + '</div>';
                     pollATCommandStatus(data.jobId, command, 0);
                     return;
                 }
-                const resp = (data.response !== undefined) ? data.response : 'OK';
+                if (typeof data.response !== 'string') throw new Error(t('invalid_response'));
+                const resp = data.response;
                 const showResp = escapeHtml((resp === '') ? t('value_empty') : resp);
                 document.getElementById('atResponse').innerHTML = 
                     '<div class="log-entry">' + t('at_command_label') + safeCommand + '</div>' +
@@ -2241,11 +2253,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
         function pollATCommandStatus(jobId, command, attempt) {
             const safeCommand = escapeHtml(command);
-            fetch('/api/debug/at/status?id=' + encodeURIComponent(jobId))
-                .then(response => response.json())
+            return fetchDebugJson('/api/debug/at/status?id=' + encodeURIComponent(jobId))
                 .then(data => {
-                    if (!data.success) {
-                        throw new Error(data.error || t('value_unknown'));
+                    if (data.success !== true || data.jobId !== jobId || typeof data.complete !== 'boolean') {
+                        throw new Error(t('invalid_response'));
                     }
                     if (!data.complete) {
                         if (attempt < 90) {
@@ -2255,7 +2266,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                         }
                         return;
                     }
-                    const resp = (data.response !== undefined) ? data.response : 'OK';
+                    if (typeof data.response !== 'string') throw new Error(t('invalid_response'));
+                    const resp = data.response;
                     const showResp = escapeHtml((resp === '') ? t('value_empty') : resp);
                     document.getElementById('atResponse').innerHTML =
                         '<div class="log-entry">' + t('at_command_label') + safeCommand + '</div>' +

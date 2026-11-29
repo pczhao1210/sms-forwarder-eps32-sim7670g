@@ -41,10 +41,11 @@ struct {
   bool accept = true;
   std::vector<int> calls;
   bool isSMSActive(int id) { return id == activeId; }
-  bool forwardSMS(const String&, const String&, bool retry, int id, bool manual) {
-    assert(retry && !manual);
+  bool forwardSMS(const String&, const String&, unsigned attempt, int id, bool manual) {
+    assert(attempt && !manual);
+    if (!accept || !smsStorage.updateSMSStatus(id, SMSStatus::RETRYING, "10000", "", attempt)) return false;
     calls.push_back(id);
-    return accept;
+    return true;
   }
 } notificationManager;
 struct {

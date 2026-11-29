@@ -18,6 +18,77 @@ const config = {
   webAuth: { enabled: true, username: 'admin', hasPassword: true },
 };
 
+async function checkDebugAndLogs(page, dialogs) {
+  let submissions = 0, polls = 0;
+  await page.route(/\/api\/debug\/time\?/, async route => {
+    const url = new URL(route.request().url());
+    if (route.request().method() === 'POST') {
+      assert.equal(url.searchParams.get('async'), '1');
+      ++submissions;
+      return route.fulfill({ status: 202, json: { id: 17, complete: false } });
+    }
+    assert.equal(url.searchParams.get('id'), '17');
+    ++polls;
+    await route.fulfill({ json: polls === 1 ? { id: 17, complete: false }
+      : { id: submissions === 2 ? 18 : 17, complete: true, success: true, source: 'modem' } });
+  });
+  await page.locator('[data-page="debug"]').click();
+  await page.locator('#timeSyncBtn').click();
+  assert.equal(await page.locator('#timeSyncBtn').isDisabled(), true);
+  await page.evaluate(() => syncTimeNow());
+  await page.waitForFunction(() => !document.getElementById('timeSyncBtn').disabled);
+  assert.equal(submissions, 1);
+  assert.equal(polls, 2);
+  assert.equal(dialogs.at(-1), 'Time sync ok (Modem time)');
+  await page.evaluate(() => syncTimeNow());
+  assert.match(dialogs.at(-1), /Invalid response/);
+
+  const atReplies = [
+    { status: 409, json: { success: false, error: 'modem_job_busy' } },
+    { json: { success: true } },
+    { status: 202, json: { success: true, queued: true, jobId: 7 } },
+  ];
+  await page.route('**/api/debug/at', route => route.fulfill(atReplies.shift()));
+  await page.route('**/api/debug/at/status?*', route =>
+    route.fulfill({ json: { jobId: 7, success: true, complete: true, response: 'OK' } }));
+  for (const error of [/modem_job_busy/, /Invalid response/]) {
+    await page.evaluate(() => sendATCommand());
+    const feedback = await page.locator('#atResponse').innerText();
+    assert.match(feedback, error);
+    assert.doesNotMatch(feedback, /\bOK\b/);
+  }
+  await page.locator('[onclick="sendATCommand()"]').click();
+  await page.waitForFunction(() => document.getElementById('atResponse').textContent.includes('OK'));
+
+  const offsets = [];
+  const olderPages = [
+    { error: '<b>read failed</b>' },
+    { offset: 1, logs: [], hasMore: true },
+    { offset: 0, logs: [{ message: 'wrong page' }], hasMore: true },
+    { offset: 1, logs: [{ message: 'older entry' }], hasMore: false },
+  ];
+  await page.route('**/api/logs?*', route => {
+    const offset = Number(new URL(route.request().url()).searchParams.get('offset'));
+    offsets.push(offset);
+    const pageData = offset === 0 ? { offset, logs: [{ message: 'recent entry' }], hasMore: true } : olderPages.shift();
+    return route.fulfill({ json: pageData });
+  });
+  await page.locator('[data-page="logs"]').click();
+  await page.waitForFunction(() => document.getElementById('logsContainer').textContent.includes('recent entry'));
+  for (const [i, error] of [/<b>read failed<\/b>/, /Invalid response/, /Invalid response/].entries()) {
+    await page.evaluate(() => loadAllLogs());
+    assert.match(await page.locator('#logsStatus').innerText(), error);
+    assert.equal(await page.locator('#logsStatus b').count(), 0);
+    assert.equal(offsets.length, i + 2);
+    assert.equal(await page.locator('#logsLoadAllBtn').isDisabled(), false);
+    assert.match(await page.locator('#logsContainer').innerText(), /recent entry/);
+  }
+  await page.evaluate(() => loadAllLogs());
+  assert.deepEqual(offsets, [0, 1, 1, 1, 1]);
+  assert.match(await page.locator('#logsContainer').innerText(), /older entry[\s\S]+recent entry/);
+  assert.equal(await page.locator('#logsLoadAllBtn').isDisabled(), true);
+}
+
 async function main() {
   const browser = await chromium.launch({ headless: true });
   const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), 'sms-browser-test-'));
@@ -144,6 +215,7 @@ async function main() {
       }).map(element => element.id || element.textContent));
       assert.deepEqual(overflows, []);
       await page.locator('#notificationForm').screenshot({ path: path.join(artifacts, `notification-${viewport.width}.png`) });
+      await checkDebugAndLogs(page, dialogs);
       assert.deepEqual(errors, []);
       await context.close();
     }

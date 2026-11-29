@@ -80,8 +80,8 @@ If you forget a custom Web password, send `RESET WEB AUTH` followed by a newline
 - Dashboard: battery, SIM registration, signal, memory, and device status.
 - Config: WiFi, notification channels, battery alerts, network options, SMS filters, and system settings.
 - SMS: message list, manual forwarding, deletion, sending, and statistics.
-- Logs: recent runtime logs and clearing tools.
-- Debug: AT command testing, WiFi/network diagnostics, and LED tests.
+- Logs: view, page through or clear recent entries. A failed page leaves the entries on screen; select **View All** again to retry.
+- Debug: AT command testing, WiFi/network diagnostics, LED tests, and manual time sync. Sync runs in the background and reports whether NTP or the modem supplied the time.
 
 ## Notes
 

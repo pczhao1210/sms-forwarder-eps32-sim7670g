@@ -111,11 +111,11 @@ Statistics StatisticsManager::getStatistics() {
 }
 
 bool StatisticsManager::wasDailyReportSent(int32_t dateKey) {
-  return dateKey > 0 && stats.lastDailyReportDate == dateKey;
+  return dateKey > 0 && dateKey <= stats.lastDailyReportDate;
 }
 
 bool StatisticsManager::wasWeeklyReportSent(int32_t dateKey) {
-  return dateKey > 0 && stats.lastWeeklyReportDate == dateKey;
+  return dateKey > 0 && dateKey <= stats.lastWeeklyReportDate;
 }
 
 bool StatisticsManager::markDailyReportSent(int32_t dateKey) {

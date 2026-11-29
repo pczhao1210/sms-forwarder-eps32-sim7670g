@@ -3,6 +3,7 @@ const path = require('node:path');
 const { extractFunction, runCpp } = require('./host_cpp');
 const root = path.join(__dirname, '../sms_forwarder_esp32s3_sim7670g/src');
 const source = fs.readFileSync(path.join(root, 'notification_manager.cpp'), 'utf8');
+const statsSource = fs.readFileSync(path.join(root, 'statistics_manager.cpp'), 'utf8');
 const structures = source.slice(source.indexOf('struct NotificationJob'), source.indexOf('std::deque<NotificationJob>'));
 runCpp(`
 #include "${path.join(root, 'config_manager.h')}"
@@ -85,5 +86,27 @@ int main() {
  assert(latestNotificationTest.complete && latestNotificationTest.id == 7);
  assert(latestNotificationTest.enabledMask == 63 && latestNotificationTest.successMask == 8);
  std::cout << "Notification completion and report tests passed.\\n";
+}
+`);
+
+runCpp(`
+#include "${path.join(root, 'statistics_manager.h')}"
+#include <cassert>
+Statistics StatisticsManager::stats{};
+bool statisticsDirty = false;
+bool durable = false;
+bool StatisticsManager::saveStatistics() { return durable; }
+${['wasDailyReportSent', 'wasWeeklyReportSent', 'markDailyReportSent', 'markWeeklyReportSent']
+    .map(name => extractFunction(statsSource, 'bool StatisticsManager::' + name + '(')).join('\n')}
+int main() {
+  for (bool weekly : {false, true}) {
+    auto sent = weekly ? StatisticsManager::wasWeeklyReportSent : StatisticsManager::wasDailyReportSent;
+    auto mark = weekly ? StatisticsManager::markWeeklyReportSent : StatisticsManager::markDailyReportSent;
+    durable = false;
+    assert(!mark(20261123) && !sent(20261123));
+    durable = true;
+    assert(mark(20261123));
+    assert(sent(20261123) && sent(20261116) && !sent(20261130));
+  }
 }
 `);

@@ -8,8 +8,9 @@
 #include <stdlib.h>
 #include <esp_sntp.h>
 #include "sim7670g_manager.h"
+#include "watchdog_manager.h"
+#include <limits.h>
 
-static bool timeSynced = false;
 static bool timeFallbackWarned = false;
 static String lastSyncSource = "none";
 static const time_t MIN_VALID_EPOCH = 1609459200; // 2021-01-01
@@ -23,6 +24,7 @@ static bool ntpSyncInProgress = false;
 static volatile bool ntpSyncCallbackReceived = false;
 static unsigned long ntpSyncStartMs = 0;
 static const unsigned long NTP_SYNC_TIMEOUT_MS = 10000UL;
+static ManualTimeSyncResult manualSync;
 
 static void handleSntpTimeSync(struct timeval* timeValue) {
   (void)timeValue;
@@ -30,7 +32,6 @@ static void handleSntpTimeSync(struct timeval* timeValue) {
 }
 
 static void markNtpSyncSuccess() {
-  timeSynced = true;
   timeFallbackWarned = false;
   lastSyncSource = "ntp";
   lastTimeSyncSuccessMs = millis();
@@ -46,7 +47,6 @@ static bool startNtpSyncAttempt() {
   lastTimeSyncAttemptMs = millis();
   if (WiFi.status() != WL_CONNECTED) {
     LOGW("TIME", "time_sync_no_wifi");
-    timeSynced = false;
     ntpSyncInProgress = false;
     return false;
   }
@@ -79,7 +79,7 @@ static time_t timegmCompat(struct tm* t) {
 }
 
 static bool applyEpoch(time_t epoch) {
-  if (epoch <= 0) return false;
+  if (epoch < MIN_VALID_EPOCH) return false;
   struct timeval tv;
   tv.tv_sec = epoch;
   tv.tv_usec = 0;
@@ -109,7 +109,7 @@ static bool parseModemClock(const String& response, time_t& epochOut) {
     tzSign = -1;
   }
   int tzQuarter = 0;
-  if (tzSignPos >= 0 && tzSignPos + 1 < ts.length()) {
+  if (tzSignPos >= 0 && static_cast<size_t>(tzSignPos) + 1 < ts.length()) {
     tzQuarter = ts.substring(tzSignPos + 1).toInt() * tzSign;
   }
 
@@ -130,7 +130,6 @@ static bool parseModemClock(const String& response, time_t& epochOut) {
 
 bool syncTimeFromModem() {
   lastModemSyncAttemptMs = millis();
-  ntpSyncInProgress = false;
   if (simState != SIM_STATE_READY) {
     LOGW("TIME", "time_sync_modem_not_ready");
     return false;
@@ -147,7 +146,6 @@ bool syncTimeFromModem() {
     return false;
   }
   if (applyEpoch(epoch)) {
-    timeSynced = true;
     timeFallbackWarned = false;
     lastSyncSource = "modem";
     lastTimeSyncSuccessMs = millis();
@@ -165,75 +163,79 @@ bool isTimeSynced() {
   return now >= MIN_VALID_EPOCH;
 }
 
-bool initTimeSync() {
-  if (!startNtpSyncAttempt()) {
-    return false;
-  }
-
-  while (!ntpSyncCallbackReceived &&
-         millis() - ntpSyncStartMs < NTP_SYNC_TIMEOUT_MS) {
-    delay(50);
-  }
-
-  struct tm timeinfo;
-  if (ntpSyncCallbackReceived && getLocalTime(&timeinfo, 1)) {
+static bool advanceNtpSyncAttempt() {
+  if (ntpSyncCallbackReceived && isTimeSynced()) {
     markNtpSyncSuccess();
     return true;
   }
-
+  if (WiFi.status() == WL_CONNECTED && millis() - ntpSyncStartMs < NTP_SYNC_TIMEOUT_MS) return false;
   LOGW("TIME", "time_sync_fail");
-  timeSynced = false;
   ntpSyncInProgress = false;
-  if (syncTimeFromModem()) {
-    timeSynced = true;
-    timeFallbackWarned = false;
-    return true;
+  return syncTimeFromModem();
+}
+
+bool initTimeSync() {
+  if (!startNtpSyncAttempt()) return false;
+  while (ntpSyncInProgress) {
+    watchdogManager.feedWatchdog();
+    if (advanceNtpSyncAttempt()) return true;
+    if (ntpSyncInProgress) delay(50);
   }
   return false;
 }
 
-void pollTimeSyncRecovery() {
+int startManualTimeSync() {
+  if (manualSync.id && !manualSync.complete) return 0;
+  manualSync.id = manualSync.id == INT_MAX ? 1 : manualSync.id + 1;
+  manualSync.complete = false;
+  manualSync.source = "none";
+  if (!ntpSyncInProgress && WiFi.status() == WL_CONNECTED) startNtpSyncAttempt();
+  return manualSync.id;
+}
+
+const ManualTimeSyncResult& getManualTimeSyncResult() {
+  return manualSync;
+}
+
+void pollTimeSyncRecovery(bool modemRegistered) {
   static bool lastWifiConnected = false;
+  static bool lastRegistered = false;
   bool wifiConnected = (WiFi.status() == WL_CONNECTED);
+  bool wifiJustConnected = wifiConnected && !lastWifiConnected;
+  bool modemJustRegistered = modemRegistered && !lastRegistered;
+  lastWifiConnected = wifiConnected;
+  lastRegistered = modemRegistered;
   unsigned long now = millis();
 
-  if (ntpSyncInProgress) {
-    if (!wifiConnected) {
-      ntpSyncInProgress = false;
-    } else {
-      struct tm timeinfo;
-      if (ntpSyncCallbackReceived && getLocalTime(&timeinfo, 1)) {
-        markNtpSyncSuccess();
-      } else if (now - ntpSyncStartMs >= NTP_SYNC_TIMEOUT_MS) {
-        LOGW("TIME", "time_sync_fail");
-        ntpSyncInProgress = false;
-        timeSynced = false;
-        if (simState == SIM_STATE_READY) {
-          syncTimeFromModem();
-        }
+  bool manualPending = manualSync.id && !manualSync.complete;
+  if (ntpSyncInProgress || manualPending) {
+    bool ok = ntpSyncInProgress ? advanceNtpSyncAttempt() : syncTimeFromModem();
+    if (manualPending && !ntpSyncInProgress) {
+      manualSync.complete = true;
+      if (ok) {
+        manualSync.source = lastSyncSource;
+        LOGI("TIME", "time_sync_manual_ok", manualSync.source.c_str());
+      } else {
+        LOGW("TIME", "time_sync_manual_fail");
       }
     }
+    return;
   }
 
-  bool wifiJustConnected = wifiConnected && !lastWifiConnected;
   bool timeValid = isTimeSynced();
   bool dueForRefresh = timeValid && lastSyncSource == "ntp" &&
                        lastTimeSyncSuccessMs > 0 &&
                        (now - lastTimeSyncSuccessMs >= TIME_SYNC_REFRESH_INTERVAL_MS);
   bool dueForRetry = !timeValid &&
                      (lastTimeSyncAttemptMs == 0 || (now - lastTimeSyncAttemptMs >= TIME_SYNC_RETRY_INTERVAL_MS));
+  bool modemRetryDue = !wifiConnected && (lastModemSyncAttemptMs == 0 ||
+                       now - lastModemSyncAttemptMs >= MODEM_TIME_SYNC_RETRY_INTERVAL_MS);
 
   if (wifiConnected && (wifiJustConnected || dueForRetry || dueForRefresh)) {
-    if (!ntpSyncInProgress) {
-      startNtpSyncAttempt();
-    }
-  } else if (!wifiConnected && !timeValid && simState == SIM_STATE_READY) {
-    if (lastModemSyncAttemptMs == 0 || (now - lastModemSyncAttemptMs >= MODEM_TIME_SYNC_RETRY_INTERVAL_MS)) {
-      syncTimeFromModem();
-    }
+    startNtpSyncAttempt();
+  } else if (!timeValid && simState == SIM_STATE_READY && (modemJustRegistered || modemRetryDue)) {
+    syncTimeFromModem();
   }
-
-  lastWifiConnected = wifiConnected;
 }
 
 uint64_t getEpochMillis() {

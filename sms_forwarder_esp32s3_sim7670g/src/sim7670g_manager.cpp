@@ -1868,16 +1868,13 @@ void SystemStatusManager::initStatus() {
   
   status.signalStrength = -999;
   status.simReady = false;
-  status.networkConnected = false;
-  status.csRegistered = false;
-  status.epsRegistered = false;
+  status.clearRegistration();
   status.dataAttached = false;
   status.operatorName = "Unknown";
   status.operatorCode = "Unknown";
   status.homeOperatorName = "Unknown";
   status.homeOperatorCode = "Unknown";
   status.networkType = "Unknown";
-  status.isRoaming = false;
   status.lastUpdate = 0;
   status.initialized = true;
   
@@ -1889,9 +1886,7 @@ void SystemStatusManager::initStatus() {
 void SystemStatusManager::updateStatus() {
   if (simState != SIM_STATE_READY) {
     status.simReady = false;
-    status.networkConnected = false;
-    status.csRegistered = false;
-    status.epsRegistered = false;
+    status.clearRegistration();
     status.dataAttached = false;
     status.signalStrength = -999;
     return;
@@ -1924,9 +1919,7 @@ void SystemStatusManager::refreshAllStatus() {
     queryAllStatus();
   } else {
     status.simReady = false;
-    status.networkConnected = false;
-    status.csRegistered = false;
-    status.epsRegistered = false;
+    status.clearRegistration();
     status.dataAttached = false;
     status.signalStrength = -999;
     status.lastUpdate = millis();
@@ -2018,10 +2011,7 @@ void SystemStatusManager::querySIMStatus() {
 
 void SystemStatusManager::queryNetworkStatus() {
   if (simState != SIM_STATE_READY) {
-    status.networkConnected = false;
-    status.csRegistered = false;
-    status.epsRegistered = false;
-    status.isRoaming = false;
+    status.clearRegistration();
     return;
   }
   
@@ -2038,22 +2028,17 @@ void SystemStatusManager::queryNetworkStatus() {
     gotCs = parseRegStatFromResponse(response, "+CREG:", csStat);
   }
 
-  bool updated = false;
   if (gotEps) {
-    status.epsRegistered = (epsStat == 1 || epsStat == 5);
-    updated = true;
+    status.epsRegistered = isRegisteredStat(epsStat);
+    status.epsRoaming = epsStat == 5;
   }
   if (gotCs) {
-    status.csRegistered = (csStat == 1 || csStat == 5);
-    updated = true;
+    status.csRegistered = isRegisteredStat(csStat);
+    status.csRoaming = csStat == 5;
   }
-  if (updated) {
+  if (gotEps || gotCs) {
     status.networkConnected = status.epsRegistered || status.csRegistered;
-    if (gotEps) {
-      status.isRoaming = (epsStat == 5);
-    } else if (gotCs) {
-      status.isRoaming = (csStat == 5);
-    }
+    status.isRoaming = status.epsRoaming || status.csRoaming;
   } else if (config.debug.atCommandEcho) {
     LOGD("STATUS", "status_no_reg_keep");
   }

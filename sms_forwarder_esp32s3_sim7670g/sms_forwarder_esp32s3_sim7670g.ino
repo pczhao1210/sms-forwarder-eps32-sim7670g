@@ -32,12 +32,8 @@ extern WebServer server;
 
 
 // SMS处理函数声明
-bool sendDailyReport();
-bool sendWeeklyReport();
-
-static bool getCurrentReportTime(struct tm& timeinfo) {
-  return getConfiguredLocalTime(timeinfo);
-}
+bool sendDailyReport(int32_t reportDate);
+bool sendWeeklyReport(int32_t reportDate);
 
 static int32_t getReportDateKey(const struct tm& timeinfo) {
   return (timeinfo.tm_year + 1900) * 10000 +
@@ -160,17 +156,6 @@ void loop() {
     }
     networkManager.detectRoaming(); // 漫游状态变更触发告警
     networkManager.checkNetworkStatus(); // 低频维护网络与数据策略
-    {
-      static bool lastRegistered = false;
-      SystemStatus sysStatus = systemStatus.getStatus();
-      bool registered = sysStatus.csRegistered || sysStatus.epsRegistered;
-      if (registered && !lastRegistered) {
-        if (!isTimeSynced()) {
-          syncTimeFromModem();
-        }
-      }
-      lastRegistered = registered;
-    }
   }
   
   // 定期任务
@@ -189,28 +174,16 @@ void loop() {
     cleanupLongSMSBuffers();
     memoryManager.optimizeMemory();
     
-    // 检查日报
-    if (config.reporting.dailyReportEnabled) {
-      struct tm timeinfo = {};
-      int32_t reportDate = 0;
-      if (getCurrentReportTime(timeinfo) &&
-          timeinfo.tm_hour >= config.reporting.reportHour &&
-          (reportDate = getReportDateKey(timeinfo)) > 0 &&
-          !statisticsManager.wasDailyReportSent(reportDate)) {
-        sendDailyReport();
+    struct tm timeinfo = {};
+    if ((config.reporting.dailyReportEnabled || config.reporting.weeklyReportEnabled) &&
+        getConfiguredLocalTime(timeinfo) && timeinfo.tm_hour >= config.reporting.reportHour) {
+      const int32_t reportDate = getReportDateKey(timeinfo);
+      if (config.reporting.dailyReportEnabled && !statisticsManager.wasDailyReportSent(reportDate)) {
+        sendDailyReport(reportDate);
       }
-    }
-    
-    // 检查周报（设备时区周一同一小时触发一次）
-    if (config.reporting.weeklyReportEnabled) {
-      struct tm timeinfo = {};
-      int32_t reportDate = 0;
-      if (getCurrentReportTime(timeinfo) &&
-          timeinfo.tm_wday == 1 &&
-          timeinfo.tm_hour >= config.reporting.reportHour &&
-          (reportDate = getReportDateKey(timeinfo)) > 0 &&
+      if (config.reporting.weeklyReportEnabled && timeinfo.tm_wday == 1 &&
           !statisticsManager.wasWeeklyReportSent(reportDate)) {
-        sendWeeklyReport();
+        sendWeeklyReport(reportDate);
       }
     }
     
@@ -224,16 +197,15 @@ void loop() {
   retryManager.processRetries();
   pollWiFiReconnect();
   if (!modemAsyncJobRunning) {
-    pollTimeSyncRecovery();
+    const SystemStatus status = systemStatus.getStatus();
+    pollTimeSyncRecovery(status.csRegistered || status.epsRegistered);
   }
   sleepManager.checkSleepCondition();
   
   delay(10);
 }
 
-bool sendDailyReport() {
-  struct tm reportTime = {};
-  if (!getCurrentReportTime(reportTime)) return false;
+bool sendDailyReport(int32_t reportDate) {
   Statistics stats = statisticsManager.getStatistics();
   
   String message = "每日统计报告\n";
@@ -243,17 +215,15 @@ bool sendDailyReport() {
   message += "推送失败: " + String(stats.totalPushFailed) + "\n";
   message += "运行时间: " + String(stats.uptime / 3600) + "小时";
   
-  bool queued = notificationManager.forwardSMS("系统报告", message, false, 0, false,
-                                               NotificationKind::DailyReport, getReportDateKey(reportTime));
+  bool queued = notificationManager.forwardSMS("系统报告", message, 0, 0, false,
+                                               NotificationKind::DailyReport, reportDate);
   if (queued) {
     logManager.addLog(LOG_INFO, "REPORT", "发送每日报告");
   }
   return queued;
 }
 
-bool sendWeeklyReport() {
-  struct tm reportTime = {};
-  if (!getCurrentReportTime(reportTime)) return false;
+bool sendWeeklyReport(int32_t reportDate) {
   Statistics stats = statisticsManager.getStatistics();
   
   String message = "每周统计报告\n";
@@ -264,8 +234,8 @@ bool sendWeeklyReport() {
   message += "推送失败: " + String(stats.totalPushFailed) + "\n";
   message += "运行天数: " + String(stats.uptime / 86400.0, 1);
   
-  bool queued = notificationManager.forwardSMS("系统周报", message, false, 0, false,
-                                               NotificationKind::WeeklyReport, getReportDateKey(reportTime));
+  bool queued = notificationManager.forwardSMS("系统周报", message, 0, 0, false,
+                                               NotificationKind::WeeklyReport, reportDate);
   if (queued) {
     logManager.addLog(LOG_INFO, "REPORT", "发送每周报告");
   }

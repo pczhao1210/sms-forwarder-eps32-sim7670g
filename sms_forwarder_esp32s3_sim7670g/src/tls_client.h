@@ -9,7 +9,7 @@
 extern const uint8_t smsRootBundleStart[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t smsRootBundleEnd[] asm("_binary_x509_crt_bundle_end");
 
-inline bool configureTlsClient(WiFiClientSecure& client, const String& host, const Config& settings,
+inline bool configureTlsClient(WiFiClientSecure& client, const String& host, const NotificationSettings& settings,
                                const char** failureReason = nullptr) {
   auto fail = [&](const char* reason) {
     if (failureReason) *failureReason = reason;
