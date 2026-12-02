@@ -18,6 +18,30 @@ const config = {
   webAuth: { enabled: true, username: 'admin', hasPassword: true },
 };
 
+async function checkCellularDashboard(page) {
+  const status = { network: 'Connected', isRoaming: true, dataPolicy: 1, dataActivationAllowed: true,
+    dataAttached: true, dataAttachmentKnown: true, dataContextActive: false, wifiConnected: true };
+  await page.route('**/api/status', route => route.fulfill({ json: status }));
+  await page.route('**/api/statistics', route => route.fulfill({ status: 503, json: { success: false } }));
+  await page.locator('[data-page="dashboard"]').click();
+  await page.waitForFunction(() => document.getElementById('dataStatus').textContent === 'Inactive');
+  assert.equal(await page.locator('#dataPolicyState').innerText(), 'Yes');
+  assert.equal(await page.locator('#dataAttachment').innerText(), 'Yes');
+  assert.equal(await page.locator('#wifiStatus').innerText(), 'Connected');
+  await page.waitForFunction(() => document.getElementById('smsReceived').textContent === 'Unknown');
+  Object.assign(status, { dataActivationAllowed: false, dataContextActive: true });
+  await page.evaluate(() => loadDashboard());
+  await page.waitForFunction(() => document.getElementById('dataPolicyState').textContent === 'No');
+  assert.equal(await page.locator('#dataStatus').innerText(), 'Active'); // policy is not observed state
+  Object.assign(status, { dataActivationAllowed: true, dataContextActive: null, dataAttachmentKnown: false });
+  await page.locator('#lang-zh').click();
+  await page.evaluate(() => loadDashboard());
+  await page.waitForFunction(() => document.getElementById('dataStatus').textContent === '未知');
+  assert.equal(await page.locator('#dataPolicyState').innerText(), '是');
+  assert.equal(await page.locator('#dataAttachment').innerText(), '未知');
+  await page.locator('#lang-en').click();
+}
+
 async function checkSdCardUi(page) {
   let submissions = 0, polls = 0, hold;
   const firstPost = new Promise(resolve => { hold = resolve; });
@@ -288,6 +312,7 @@ async function main() {
       }).map(element => element.id || element.textContent));
       assert.deepEqual(overflows, []);
       await page.locator('#notificationForm').screenshot({ path: path.join(artifacts, `notification-${viewport.width}.png`) });
+      await checkCellularDashboard(page);
       await checkSdCardUi(page);
       await checkDebugAndLogs(page, dialogs);
       await checkSmsActions(page, dialogs);

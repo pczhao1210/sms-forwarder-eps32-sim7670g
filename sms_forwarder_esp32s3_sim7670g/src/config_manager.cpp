@@ -1,13 +1,13 @@
 #include "config_manager.h"
 
-#include <ArduinoJson.h>
+#include "public_config_json.h"
 #include <SPIFFS.h>
 #include <initializer_list>
 #include <type_traits>
 #include <esp_partition.h>
 
 #include "sms_filter.h"
-#include "verified_file.h"
+#include "verified_json.h"
 #include "bootstrap_credentials.h"
 
 Config config;
@@ -75,36 +75,20 @@ static bool validConfigDocument(const DynamicJsonDocument& doc) {
   return tlsHandshakeFitsWatchdog(handshakeSeconds, watchdogSeconds);
 }
 
-enum class ConfigRead { Valid, Missing, Invalid, Unavailable };
-
-static ConfigRead readConfigDocument(const char* path, DynamicJsonDocument& doc) {
-  bool exists;
-  size_t size;
-  if (!probeSpiffsFile(path, exists, size)) return ConfigRead::Unavailable;
-  if (!exists) return ConfigRead::Missing;
-  File file = SPIFFS.open(path, "r");
-  if (!file || file.size() != size || !doc.capacity()) return ConfigRead::Unavailable;
-  CheckedJsonReader reader{file, size};
-  DeserializationError error = deserializeJson(doc, reader);
-  if (reader.failed || error == DeserializationError::NoMemory || doc.overflowed()) return ConfigRead::Unavailable;
-  if (error || !validConfigDocument(doc)) return ConfigRead::Invalid;
-  for (int c; (c = reader.read()) >= 0;) {
-    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return ConfigRead::Invalid;
-  }
-  return reader.failed ? ConfigRead::Unavailable : ConfigRead::Valid;
-}
-
-template <typename TDoc>
-static void populateConfigDocument(TDoc& doc, const Config& config, bool includeSecrets, bool includeWebAuthPassword) {
+static void populateConfigDocument(JsonDocument& doc, const Config& config, bool includeSecrets) {
+  auto secret = [includeSecrets](JsonObject section, const char* field, const char* flag, const String& value) {
+    if (includeSecrets) section[field] = value;
+    else section[field] = "";
+    section[flag] = !value.isEmpty();
+  };
   doc["lang"] = config.lang;
 
-  JsonObject timeConfig = doc["time"].template to<JsonObject>();
+  JsonObject timeConfig = doc["time"].to<JsonObject>();
   timeConfig["timezoneOffsetMinutes"] = config.time.timezoneOffsetMinutes;
 
-  JsonObject wifi = doc["wifi"].template to<JsonObject>();
+  JsonObject wifi = doc["wifi"].to<JsonObject>();
   wifi["ssid"] = config.wifi.ssid;
-  wifi["password"] = includeSecrets ? config.wifi.password : "";
-  wifi["hasPassword"] = !config.wifi.password.isEmpty();
+  secret(wifi, "password", "hasPassword", config.wifi.password);
   wifi["useCustomDns"] = config.wifi.useCustomDns;
   wifi["forceStaticDns"] = config.wifi.forceStaticDns;
   wifi["staticIp"] = config.wifi.staticIp;
@@ -113,51 +97,40 @@ static void populateConfigDocument(TDoc& doc, const Config& config, bool include
   wifi["dns1"] = config.wifi.dns1;
   wifi["dns2"] = config.wifi.dns2;
 
-  JsonObject bark = doc["bark"].template to<JsonObject>();
+  JsonObject bark = doc["bark"].to<JsonObject>();
   bark["enabled"] = config.bark.enabled;
-  bark["key"] = includeSecrets ? config.bark.key : "";
-  bark["url"] = includeSecrets ? config.bark.url : "";
-  bark["hasKey"] = !config.bark.key.isEmpty();
-  bark["hasUrl"] = !config.bark.url.isEmpty();
+  secret(bark, "key", "hasKey", config.bark.key);
+  secret(bark, "url", "hasUrl", config.bark.url);
 
-  JsonObject serverChan = doc["serverChan"].template to<JsonObject>();
+  JsonObject serverChan = doc["serverChan"].to<JsonObject>();
   serverChan["enabled"] = config.serverChan.enabled;
-  serverChan["key"] = includeSecrets ? config.serverChan.key : "";
-  serverChan["url"] = includeSecrets ? config.serverChan.url : "";
-  serverChan["hasKey"] = !config.serverChan.key.isEmpty();
-  serverChan["hasUrl"] = !config.serverChan.url.isEmpty();
+  secret(serverChan, "key", "hasKey", config.serverChan.key);
+  secret(serverChan, "url", "hasUrl", config.serverChan.url);
 
-  JsonObject telegram = doc["telegram"].template to<JsonObject>();
+  JsonObject telegram = doc["telegram"].to<JsonObject>();
   telegram["enabled"] = config.telegram.enabled;
-  telegram["token"] = includeSecrets ? config.telegram.token : "";
-  telegram["chatId"] = includeSecrets ? config.telegram.chatId : "";
-  telegram["url"] = includeSecrets ? config.telegram.url : "";
-  telegram["hasToken"] = !config.telegram.token.isEmpty();
-  telegram["hasChatId"] = !config.telegram.chatId.isEmpty();
-  telegram["hasUrl"] = !config.telegram.url.isEmpty();
+  secret(telegram, "token", "hasToken", config.telegram.token);
+  secret(telegram, "chatId", "hasChatId", config.telegram.chatId);
+  secret(telegram, "url", "hasUrl", config.telegram.url);
 
-  JsonObject dingtalk = doc["dingtalk"].template to<JsonObject>();
+  JsonObject dingtalk = doc["dingtalk"].to<JsonObject>();
   dingtalk["enabled"] = config.dingtalk.enabled;
-  dingtalk["webhook"] = includeSecrets ? config.dingtalk.webhook : "";
-  dingtalk["hasWebhook"] = !config.dingtalk.webhook.isEmpty();
+  secret(dingtalk, "webhook", "hasWebhook", config.dingtalk.webhook);
 
-  JsonObject feishu = doc["feishu"].template to<JsonObject>();
+  JsonObject feishu = doc["feishu"].to<JsonObject>();
   feishu["enabled"] = config.feishu.enabled;
-  feishu["webhook"] = includeSecrets ? config.feishu.webhook : "";
-  feishu["hasWebhook"] = !config.feishu.webhook.isEmpty();
+  secret(feishu, "webhook", "hasWebhook", config.feishu.webhook);
 
-  JsonObject custom = doc["custom"].template to<JsonObject>();
+  JsonObject custom = doc["custom"].to<JsonObject>();
   custom["enabled"] = config.custom.enabled;
-  custom["url"] = includeSecrets ? config.custom.url : "";
-  custom["key"] = includeSecrets ? config.custom.key : "";
-  custom["hasUrl"] = !config.custom.url.isEmpty();
-  custom["hasKey"] = !config.custom.key.isEmpty();
+  secret(custom, "url", "hasUrl", config.custom.url);
+  secret(custom, "key", "hasKey", config.custom.key);
 
-  JsonObject tls = doc["tls"].template to<JsonObject>();
+  JsonObject tls = doc["tls"].to<JsonObject>();
   tls["privateCaHost"] = config.tls.privateCaHost;
   tls["handshakeTimeoutSeconds"] = config.tls.handshakeTimeoutSeconds;
 
-  JsonObject battery = doc["battery"].template to<JsonObject>();
+  JsonObject battery = doc["battery"].to<JsonObject>();
   battery["lowThreshold"] = config.battery.lowThreshold;
   battery["criticalThreshold"] = config.battery.criticalThreshold;
   battery["alertEnabled"] = config.battery.alertEnabled;
@@ -165,19 +138,19 @@ static void populateConfigDocument(TDoc& doc, const Config& config, bool include
   battery["lowBatteryAlertEnabled"] = config.battery.lowBatteryAlertEnabled;
   battery["fullChargeAlertEnabled"] = config.battery.fullChargeAlertEnabled;
 
-  JsonObject sleep = doc["sleep"].template to<JsonObject>();
+  JsonObject sleep = doc["sleep"].to<JsonObject>();
   sleep["enabled"] = config.sleep.enabled;
   sleep["timeout"] = config.sleep.timeout;
   sleep["mode"] = config.sleep.mode;
 
-  JsonObject led = doc["led"].template to<JsonObject>();
+  JsonObject led = doc["led"].to<JsonObject>();
   led["enabled"] = config.led.enabled;
   led["brightness"] = config.led.brightness;
   led["quietHoursEnabled"] = config.led.quietHoursEnabled;
   led["quietStartMinutes"] = config.led.quietStartMinutes;
   led["quietEndMinutes"] = config.led.quietEndMinutes;
 
-  JsonObject network = doc["network"].template to<JsonObject>();
+  JsonObject network = doc["network"].to<JsonObject>();
   network["roamingAlertEnabled"] = config.network.roamingAlertEnabled;
   network["autoDisableDataRoaming"] = config.network.autoDisableDataRoaming;
   network["allowSmsDataRoaming"] = config.network.allowSmsDataRoaming;
@@ -185,38 +158,31 @@ static void populateConfigDocument(TDoc& doc, const Config& config, bool include
   network["operatorMode"] = config.network.operatorMode;
   network["radioMode"] = config.network.radioMode;
   network["apn"] = config.network.apn;
-  network["apnUser"] = includeSecrets ? config.network.apnUser : "";
-  network["apnPass"] = includeSecrets ? config.network.apnPass : "";
-  network["hasApnUser"] = !config.network.apnUser.isEmpty();
-  network["hasApnPass"] = !config.network.apnPass.isEmpty();
+  secret(network, "apnUser", "hasApnUser", config.network.apnUser);
+  secret(network, "apnPass", "hasApnPass", config.network.apnPass);
   network["dataPolicy"] = config.network.dataPolicy;
 
-  JsonObject smsFilter = doc["smsFilter"].template to<JsonObject>();
+  JsonObject smsFilter = doc["smsFilter"].to<JsonObject>();
   smsFilter["whitelistEnabled"] = config.smsFilter.whitelistEnabled;
   smsFilter["keywordFilterEnabled"] = config.smsFilter.keywordFilterEnabled;
   smsFilter["whitelist"] = config.smsFilter.whitelist;
   smsFilter["blockedKeywords"] = config.smsFilter.blockedKeywords;
 
-  JsonObject reporting = doc["reporting"].template to<JsonObject>();
+  JsonObject reporting = doc["reporting"].to<JsonObject>();
   reporting["dailyReportEnabled"] = config.reporting.dailyReportEnabled;
   reporting["weeklyReportEnabled"] = config.reporting.weeklyReportEnabled;
   reporting["reportHour"] = config.reporting.reportHour;
 
-  JsonObject debug = doc["debug"].template to<JsonObject>();
+  JsonObject debug = doc["debug"].to<JsonObject>();
   debug["atCommandEcho"] = config.debug.atCommandEcho;
 
-  JsonObject watchdog = doc["watchdog"].template to<JsonObject>();
+  JsonObject watchdog = doc["watchdog"].to<JsonObject>();
   watchdog["timeout"] = config.watchdog.timeout;
 
-  JsonObject webAuth = doc["webAuth"].template to<JsonObject>();
+  JsonObject webAuth = doc["webAuth"].to<JsonObject>();
   webAuth["enabled"] = config.webAuth.enabled;
   webAuth["username"] = config.webAuth.username;
-  webAuth["hasPassword"] = !config.webAuth.password.isEmpty();
-  if (includeWebAuthPassword) {
-    webAuth["password"] = config.webAuth.password;
-  } else {
-    webAuth["password"] = "";
-  }
+  secret(webAuth, "password", "hasPassword", config.webAuth.password);
 }
 
 static int clampIntValue(int value, int minValue, int maxValue) {
@@ -301,33 +267,11 @@ bool initConfig() {
 bool loadConfig() {
   if (!spiffsInitialized) return false;
   DynamicJsonDocument doc(16384);
-  ConfigRead primary = readConfigDocument(CONFIG_PATH, doc);
-  if (primary == ConfigRead::Unavailable) return false;
-  bool loaded = primary == ConfigRead::Valid;
-  bool found = primary != ConfigRead::Missing;
-  if (!loaded) {
-    for (const char* path : {CONFIG_BACKUP_PATH, CONFIG_TMP_PATH, CONFIG_CORRUPT_PATH}) {
-      ConfigRead state = readConfigDocument(path, doc);
-      if (state == ConfigRead::Unavailable) return false;
-      if (state == ConfigRead::Missing) continue;
-      found = true;
-      if (state != ConfigRead::Valid) continue;
-      if (primary == ConfigRead::Invalid) {
-        bool quarantined;
-        size_t ignored;
-        if (!probeSpiffsFile(CONFIG_CORRUPT_PATH, quarantined, ignored)) return false;
-        if (quarantined) {
-          if (!SPIFFS.remove(CONFIG_PATH)) return false;
-        } else if (!SPIFFS.rename(CONFIG_PATH, CONFIG_CORRUPT_PATH)) return false;
-      }
-      if (!SPIFFS.rename(path, CONFIG_PATH)) return false;
-      loaded = true;
-      break;
-    }
-  }
-  if (found && !loaded) return false;
+  JsonFileState state = recoverJsonFile(CONFIG_PATH, CONFIG_BACKUP_PATH, CONFIG_TMP_PATH, CONFIG_CORRUPT_PATH,
+                                        doc, validConfigDocument);
+  if (state == JsonFileState::Invalid || state == JsonFileState::Unavailable) return false;
   setDefaultConfig();
-  if (!loaded) {
+  if (state == JsonFileState::Missing) {
     if (!saveConfig()) return false;
     smsFilter.loadFromConfigStrings(config.smsFilter.whitelist, config.smsFilter.blockedKeywords);
     return true;
@@ -483,7 +427,7 @@ bool saveConfig(Config& config) {
   }
 
   DynamicJsonDocument doc(16384);
-  populateConfigDocument(doc, config, true, true);
+  populateConfigDocument(doc, config, true);
   if (doc.overflowed()) {
     Serial.println("配置数据过大，无法保存");
     return false;
@@ -499,7 +443,7 @@ bool saveConfig(Config& config) {
   VerifiedFileWriter writer(file);
   size_t bytesWritten = serializeJson(doc, writer);
   bool verified = writer.finish(CONFIG_TMP_PATH);
-  if (!verified || bytesWritten != measureJson(doc) || readConfigDocument(CONFIG_TMP_PATH, doc) != ConfigRead::Valid) {
+  if (!verified || bytesWritten != measureJson(doc) || readJsonFile(CONFIG_TMP_PATH, doc, validConfigDocument) != JsonFileState::Valid) {
     SPIFFS.remove(CONFIG_TMP_PATH);
     Serial.println("配置写入或回读验证失败");
     return false;
@@ -532,12 +476,9 @@ bool saveConfig(Config& config) {
   return true;
 }
 
-String exportConfigAsJson(bool includeSecrets, bool includeWebAuthPassword) {
-  DynamicJsonDocument doc(16384);
-  populateConfigDocument(doc, config, includeSecrets, includeWebAuthPassword);
-  String json;
-  serializeJson(doc, json);
-  return json;
+void populatePublicConfig(JsonDocument& doc) {
+  doc.clear();
+  populateConfigDocument(doc, config, false);
 }
 
 void setDefaultConfig() {

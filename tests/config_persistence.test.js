@@ -3,6 +3,7 @@ const path = require('node:path');
 const { extractFunction, runCpp } = require('./host_cpp');
 const root = path.join(__dirname, '../sms_forwarder_esp32s3_sim7670g/src');
 const source = fs.readFileSync(path.join(root, 'config_manager.cpp'), 'utf8');
+const web = fs.readFileSync(path.join(root, 'web_server.cpp'), 'utf8');
 const credentials = fs.readFileSync(path.join(root, 'bootstrap_credentials.cpp'), 'utf8');
 if (!process.env.ARDUINOJSON_HEADER) throw new Error('Set ARDUINOJSON_HEADER to ArduinoJson v6 single-header path');
 runCpp(`
@@ -12,7 +13,7 @@ runCpp(`
 #include <ArduinoJson.h>
 #include "${path.join(root, 'config_manager.h')}"
 #include "spiffs_stat.h"
-#include "${path.join(root, 'verified_file.h')}"
+#include "${path.join(root, 'verified_json.h')}"
 #undef stat
 struct { void println(const char*) {} } Serial;
 const String& getBootstrapWebPassword() { static String password = "admin1234"; return password; }
@@ -40,9 +41,6 @@ ${extractFunction(source, 'static bool isSpiffsPartitionErased()')}
 template <typename T>
 ${extractFunction(source, 'static bool configFieldsHaveType(')}
 ${extractFunction(source, 'static bool validConfigDocument(')}
-${source.match(/^enum class ConfigRead .*;$/m)[0]}
-${extractFunction(source, 'static ConfigRead readConfigDocument(')}
-template <typename TDoc>
 ${extractFunction(source, 'static void populateConfigDocument(')}
 ${extractFunction(source, 'static int clampIntValue(')}
 ${extractFunction(source, 'static void normalizeConfigValues(')}
@@ -50,7 +48,24 @@ ${extractFunction(source, 'void setDefaultConfig()')}
 ${extractFunction(source, 'bool saveConfig()')}
 ${extractFunction(source, 'bool saveConfig(Config&')}
 ${extractFunction(source, 'bool loadConfig()')}
-${extractFunction(source, 'String exportConfigAsJson(')}
+${extractFunction(source, 'void populatePublicConfig(')}
+struct IPAddress {
+  int last;
+  IPAddress(int, int, int, int d) : last(d) {}
+  bool operator==(const IPAddress& other) const { return last == other.last; }
+  String toString() const { return last ? "192.0.2.1" : "0.0.0.0"; }
+};
+struct { IPAddress dnsIP(int i) { return IPAddress(0,0,0,i == 0 ? 1 : 0); } } WiFi;
+struct {
+  int status = 0;
+  String body, cache;
+  void sendHeader(const String& name, const String& value) { assert(name == "Cache-Control"); cache = value; }
+  void send(int code, const char*, const String& value) { status = code; body = value; }
+} server;
+void touchActivity() {}
+template <typename TDoc>
+${extractFunction(web, 'static void sendJsonDocument(')}
+${extractFunction(web, 'void handleGetConfig()')}
 bool initBootstrapCredentials() { return true; }
 void printBootstrapAccess() {}
 ${extractFunction(source, 'bool initConfig()')}
@@ -126,7 +141,7 @@ int main() {
     DynamicJsonDocument doc(16384);
     const char* recovery = SPIFFS.exists(CONFIG_PATH) ? CONFIG_PATH : CONFIG_BACKUP_PATH;
     assert(*SPIFFS.files.at(recovery) == original);
-    assert(readConfigDocument(recovery, doc) == ConfigRead::Valid);
+    assert(readJsonFile(recovery, doc, validConfigDocument) == JsonFileState::Valid);
     assert(doc["wifi"]["ssid"].as<std::string>() == "old-config");
   }
   FakeFS::failRenameTo.clear();
@@ -145,23 +160,30 @@ int main() {
       "{\\"tls\\":{\\"handshakeTimeoutSeconds\\":6},\\"watchdog\\":{\\"timeout\\":10}}",
       "{\\"tls\\":{\\"handshakeTimeoutSeconds\\":60},\\"watchdog\\":{\\"timeout\\":64}}"}) {
     SPIFFS.files[CONFIG_PATH] = std::make_shared<std::string>(invalid);
-    assert(readConfigDocument(CONFIG_PATH, doc) == ConfigRead::Invalid);
+    assert(readJsonFile(CONFIG_PATH, doc, validConfigDocument) == JsonFileState::Invalid);
   }
   SPIFFS.files[CONFIG_PATH] = std::make_shared<std::string>("{\\"wifi\\":{\\"ssid\\":\\"partial\\"},\\"webAuth\\":{\\"enabled\\":false},\\"reporting\\":{\\"reportHour\\":0}}");
-  assert(readConfigDocument(CONFIG_PATH, doc) == ConfigRead::Valid);
+  assert(readJsonFile(CONFIG_PATH, doc, validConfigDocument) == JsonFileState::Valid);
   config.wifi.password = "SECRET_WIFI";
   config.bark.key = "SECRET_BARK";
   config.bark.url = "https://host/path?SECRET_URL";
   config.custom.url = "https://host/SECRET_CUSTOM";
   config.network.apnPass = "SECRET_APN";
   config.webAuth.password = "SECRET_AUTH";
-  String redacted = exportConfigAsJson(false, false);
-  assert(redacted.find("SECRET_") == std::string::npos);
-  assert(deserializeJson(doc, redacted) == DeserializationError::Ok);
+  config.telegram.token = config.telegram.chatId = config.telegram.url = "SECRET_TG";
+  config.feishu.webhook = config.dingtalk.webhook = "SECRET_WEBHOOK";
+  handleGetConfig();
+  assert(server.status == 200 && server.cache == "no-store" && server.body.find("SECRET_") == std::string::npos);
+  assert(deserializeJson(doc, server.body) == DeserializationError::Ok);
+  assert(doc["wifi"]["dns1Current"] == "192.0.2.1" && doc["wifi"]["dns2Current"] == "");
   assert(doc["wifi"]["hasPassword"].as<bool>());
   assert(doc["bark"]["hasKey"].as<bool>() && doc["bark"]["hasUrl"].as<bool>());
   assert(doc["network"]["hasApnPass"].as<bool>());
-  assert(exportConfigAsJson(true, true).find("SECRET_WIFI") != std::string::npos);
+  assert(doc["telegram"]["hasToken"] && doc["telegram"]["hasChatId"] && doc["feishu"]["hasWebhook"]);
+  String::failReserve = true; server.cache.clear(); handleGetConfig(); String::failReserve = false;
+  assert(server.status == 503 && server.cache == "no-store" && server.body.find("SECRET_") == String::npos);
+  config.smsFilter.whitelist = String(18000, '1'); handleGetConfig();
+  assert(server.status == 503 && server.body.find("whitelist") == String::npos);
   SPIFFS.files.clear();
   SPIFFS.files[CONFIG_PATH] = std::make_shared<std::string>(
       "{\\"wifi\\":{\\"ssid\\":\\"legacy-wifi\\"},\\"tls\\":{\\"privateCaHost\\":\\"example.invalid\\"},\\"watchdog\\":{\\"timeout\\":10}}");
@@ -182,7 +204,7 @@ int main() {
     assert(saveConfig());
     loadConfig();
     assert(config.tls.handshakeTimeoutSeconds == seconds && config.tls.privateCaHost == "private.invalid");
-    assert(deserializeJson(doc, exportConfigAsJson(false, false)) == DeserializationError::Ok);
+    populatePublicConfig(doc);
     assert(doc["tls"]["handshakeTimeoutSeconds"].as<int>() == seconds);
   }
   const std::string validSaved = *SPIFFS.files.at(CONFIG_PATH);
@@ -222,7 +244,7 @@ int main() {
     assert(config.webAuth.enabled == migrate);
     assert(config.wifi.ssid == "preserved-wifi" && config.wifi.password == "preserved-wifi-password");
     assert(*SPIFFS.files.at("/sms.json") == "preserved-sms-history");
-    assert(readConfigDocument(CONFIG_PATH, doc) == ConfigRead::Valid);
+    assert(readJsonFile(CONFIG_PATH, doc, validConfigDocument) == JsonFileState::Valid);
     assert(doc["webAuth"]["password"].as<String>() == config.webAuth.password);
   }
   std::cout << "Configuration write verification and recovery tests passed.\\n";

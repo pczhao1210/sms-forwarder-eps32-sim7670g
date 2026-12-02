@@ -138,6 +138,5 @@ bool saveConfig();
 bool saveConfig(Config& candidate);
 bool loadConfig();
 void setDefaultConfig();
-String exportConfigAsJson(bool includeSecrets = false, bool includeWebAuthPassword = false);
 
 #endif

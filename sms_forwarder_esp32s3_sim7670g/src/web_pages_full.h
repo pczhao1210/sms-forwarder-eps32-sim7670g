@@ -138,8 +138,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                                 <div data-i18n="status_sms_network">短信网络</div>
                             </div>
                             <div class="status-item">
+                                <div class="status-value" id="dataPolicyState">--</div>
+                                <div data-i18n="status_data_policy">策略是否允许激活</div>
+                            </div>
+                            <div class="status-item">
+                                <div class="status-value" id="dataAttachment">--</div>
+                                <div data-i18n="status_data_attachment">蜂窝数据附着</div>
+                            </div>
+                            <div class="status-item">
                                 <div class="status-value" id="dataStatus">--</div>
-                                <div data-i18n="status_data_connection">数据连接</div>
+                                <div data-i18n="status_data_connection">蜂窝数据上下文（CID 1）</div>
                             </div>
                         </div>
                     </section>
@@ -433,14 +441,14 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                         <label><input type="checkbox" id="auto-disable-data-roaming" name="auto-disable-data-roaming"> <span data-i18n="roaming_disable_data">漫游时自动关闭数据</span></label>
                     </div>
                     <div class="form-group">
-                        <label><input type="checkbox" id="allow-sms-data-roaming" name="allow-sms-data-roaming"> <span data-i18n="roaming_allow_sms_data">漫游时允许短信所需数据</span></label>
+                        <label><input type="checkbox" id="allow-sms-data-roaming" name="allow-sms-data-roaming"> <span data-i18n="roaming_allow_sms_data">允许漫游时激活蜂窝数据</span></label>
                     </div>
                     <div class="form-group">
                         <label data-i18n="data_policy_label">移动数据策略:</label>
                         <select id="data-policy" name="dataPolicy">
                             <option value="0" data-i18n="data_policy_off">仅短信（禁用移动数据）</option>
-                            <option value="1" data-i18n="data_policy_roaming_only">仅非漫游启用数据</option>
-                            <option value="2" data-i18n="data_policy_on">始终启用数据</option>
+                            <option value="1" data-i18n="data_policy_roaming_only">仅本地启用（可显式允许漫游）</option>
+                            <option value="2" data-i18n="data_policy_on">启用数据（遵循漫游限制）</option>
                         </select>
                     </div>
                     <div class="form-group">
@@ -699,8 +707,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 status_timezone_current: '当前时区',
                 status_time_source: '对时来源',
                 status_sms_network: '短信网络',
-                status_data_connection: '数据连接',
-                status_wifi_status: 'WiFi 状态',
+                status_data_policy: '策略是否允许激活',
+                status_data_attachment: '蜂窝数据附着',
+                status_data_connection: '蜂窝数据上下文（CID 1）',
+                status_wifi_status: 'WiFi 状态（通知转发）',
                 status_wifi_ip: 'WiFi IP',
                 status_wifi_rssi: 'WiFi RSSI',
                 status_led_status: 'LED 状态',
@@ -775,11 +785,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 network_config_title: '网络管理配置',
                 roaming_alert_enable: '漫游警告',
                 roaming_disable_data: '漫游时自动关闭数据',
-                roaming_allow_sms_data: '漫游时允许短信所需数据',
+                roaming_allow_sms_data: '允许漫游时激活蜂窝数据',
                 data_policy_label: '移动数据策略:',
                 data_policy_off: '仅短信（禁用移动数据）',
-                data_policy_roaming_only: '仅非漫游启用数据',
-                data_policy_on: '始终启用数据',
+                data_policy_roaming_only: '仅本地启用（可显式允许漫游）',
+                data_policy_on: '启用数据（遵循漫游限制）',
                 signal_interval_label: '信号检查间隔 (秒):',
                 operator_mode_label: '运营商选择:',
                 operator_auto: '自动选网',
@@ -888,8 +898,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 status_available: '可用',
                 status_unavailable: '不可用',
                 sms_indications_unconfirmed: '接收通知未确认',
-                data_status_disabled: '禁用',
-                data_status_roaming_disabled: '漫游禁用',
+                data_context_inactive: '未激活',
+                data_context_active: '已激活',
                 status_connected: '已连接',
                 status_disconnected: '未连接',
                 status_reg_format: 'CS:{0} / EPS:{1}',
@@ -914,6 +924,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 restart_fail: '重启失败',
                 notify_save_success: '推送配置保存成功',
                 save_fail: '保存失败',
+                invalid_config_field: '请检查字段 {0}',
                 save_fail_detail: '保存失败: {0}',
                 notify_test_confirm: '确定要测试所有已启用的推送渠道吗？',
                 notify_test_result: '测试结果:\\n',
@@ -1052,8 +1063,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 status_timezone_current: 'Timezone',
                 status_time_source: 'Last Sync Source',
                 status_sms_network: 'SMS Network',
-                status_data_connection: 'Data',
-                status_wifi_status: 'WiFi Status',
+                status_data_policy: 'Activation allowed by policy',
+                status_data_attachment: 'Cellular attachment',
+                status_data_connection: 'Cellular data context (CID 1)',
+                status_wifi_status: 'WiFi status (notification transport)',
                 status_wifi_ip: 'WiFi IP',
                 status_wifi_rssi: 'WiFi RSSI',
                 status_led_status: 'LED Status',
@@ -1128,11 +1141,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 network_config_title: 'Network',
                 roaming_alert_enable: 'Roaming alert',
                 roaming_disable_data: 'Disable data when roaming',
-                roaming_allow_sms_data: 'Allow data for SMS when roaming',
+                roaming_allow_sms_data: 'Allow cellular data activation when roaming',
                 data_policy_label: 'Mobile Data Policy:',
                 data_policy_off: 'SMS only (data off)',
-                data_policy_roaming_only: 'Data on when not roaming',
-                data_policy_on: 'Data always on',
+                data_policy_roaming_only: 'Local only (unless roaming is allowed)',
+                data_policy_on: 'Enable data (respect roaming controls)',
                 signal_interval_label: 'Signal check interval (s):',
                 operator_mode_label: 'Operator selection:',
                 operator_auto: 'Auto',
@@ -1241,8 +1254,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 status_available: 'Available',
                 status_unavailable: 'Unavailable',
                 sms_indications_unconfirmed: 'Receive notifications unconfirmed',
-                data_status_disabled: 'Disabled',
-                data_status_roaming_disabled: 'Disabled (roaming)',
+                data_context_inactive: 'Inactive',
+                data_context_active: 'Active',
                 status_connected: 'Connected',
                 status_disconnected: 'Disconnected',
                 status_reg_format: 'CS:{0} / EPS:{1}',
@@ -1267,6 +1280,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 restart_fail: 'Restart failed',
                 notify_save_success: 'Notification settings saved',
                 save_fail: 'Save failed',
+                invalid_config_field: 'Check the {0} field',
                 save_fail_detail: 'Save failed: {0}',
                 notify_test_confirm: 'Test all enabled channels?',
                 notify_test_result: 'Test results:\\n',
@@ -1794,15 +1808,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     document.getElementById('smsStatus').textContent = data.smsReceptionConfirmed === false && data.network === 'Connected'
                         ? t('sms_indications_unconfirmed') : t(smsAvailable ? 'status_available' : 'status_unavailable');
 
-                    const dataPolicy = (data.dataPolicy !== undefined) ? data.dataPolicy : 1;
-                    const dataAttached = data.dataAttached || false;
-                    let dataText = dataAttached ? t('status_available') : t('status_unavailable');
-                    if (dataPolicy === 0) {
-                        dataText = t('data_status_disabled');
-                    } else if (dataPolicy === 1 && data.isRoaming) {
-                        dataText = t('data_status_roaming_disabled');
-                    }
-                    document.getElementById('dataStatus').textContent = dataText;
+                    // Report the firmware's effective policy and cached observations separately.
+                    const stateText = (value, yes, no) => t(value === true ? yes : value === false ? no : 'value_unknown');
+                    document.getElementById('dataPolicyState').textContent = stateText(data.dataActivationAllowed, 'status_yes', 'status_no');
+                    document.getElementById('dataAttachment').textContent = stateText(data.dataAttachmentKnown ? data.dataAttached : null, 'status_yes', 'status_no');
+                    document.getElementById('dataStatus').textContent = stateText(data.dataContextActive, 'data_context_active', 'data_context_inactive');
 
                     const wifiConnected = data.wifiConnected || false;
                     document.getElementById('wifiStatus').textContent = wifiConnected ? t('status_connected') : t('status_disconnected');
@@ -1837,8 +1847,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             fetch('/api/statistics')
                 .then(response => response.json())
                 .then(data => {
-                    document.getElementById('smsReceived').textContent = data.totalSMSReceived || 0;
-                    document.getElementById('smsForwarded').textContent = data.totalSMSForwarded || 0;
+                    document.getElementById('smsReceived').textContent = data.totalSMSReceived ?? t('value_unknown');
+                    document.getElementById('smsForwarded').textContent = data.totalSMSForwarded ?? t('value_unknown');
                 })
                 .catch(err => console.error('加载统计失败:', err));
 
@@ -2031,17 +2041,17 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
 
         function saveNotificationConfig() {
-            const formData = new FormData(document.getElementById('notificationForm'));
-            ['bark', 'serverchan', 'telegram', 'dingtalk', 'feishu', 'custom'].forEach(channel => {
-                formData.set(channel + '-enabled', document.getElementById(channel + '-enabled').checked ? 'true' : 'false');
-            });
+            const form = document.getElementById('notificationForm');
+            const formData = new FormData(form);
+            form.querySelectorAll('input[type="checkbox"][name]').forEach(input => formData.set(input.name, String(input.checked)));
             fetch('/api/config/notification', {
                 method: 'POST',
                 body: formData
             })
             .then(response => response.json())
             .then(data => {
-                alert(data.success ? t('notify_save_success') : tFmt('save_fail_detail', data.error || t('save_fail')));
+                const reason = data.field ? tFmt('invalid_config_field', data.field) : data.error;
+                alert(data.success ? t('notify_save_success') : tFmt('save_fail_detail', reason || t('save_fail')));
             })
             .catch(err => alert(tFmt('save_fail_detail', err)));
         }
@@ -2407,9 +2417,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 .then(data => {
                     let html = '<div style="margin-bottom: 15px; padding: 10px; background: #f8f9fa; border-radius: 5px;">';
                     html += '<strong>' + t('sms_stats_label') + '</strong> ';
-                    html += t('sms_stats_received') + ': ' + (data.stats.received || 0) + ' | ';
-                    html += t('sms_stats_forwarded') + ': ' + (data.stats.forwarded || 0) + ' | ';
-                    html += t('sms_stats_filtered') + ': ' + (data.stats.filtered || 0) + ' | ';
+                    const count = key => data.stats.ready !== false && Number.isFinite(data.stats[key]) ? data.stats[key] : t('value_unknown');
+                    html += t('sms_stats_received') + ': ' + count('received') + ' | ';
+                    html += t('sms_stats_forwarded') + ': ' + count('forwarded') + ' | ';
+                    html += t('sms_stats_filtered') + ': ' + count('filtered') + ' | ';
                     html += t('sms_stats_stored') + ': ' + (data.stats.stored || 0);
                     html += '</div>';
                     

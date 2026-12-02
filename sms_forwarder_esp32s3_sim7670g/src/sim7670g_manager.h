@@ -109,6 +109,7 @@ struct SystemStatus {
   bool csRoaming = false;
   bool epsRoaming = false;
   bool dataAttached = false;
+  bool dataAttachmentKnown = false;
   String operatorName = "Unknown";
   String operatorCode = "Unknown";
   String homeOperatorName = "Unknown";

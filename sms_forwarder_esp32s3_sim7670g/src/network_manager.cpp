@@ -12,8 +12,9 @@ SMSNetworkManager networkManager;
 // 静态成员变量定义
 bool SMSNetworkManager::last_roaming_status = false;
 unsigned long SMSNetworkManager::last_check_time = 0;
-bool SMSNetworkManager::data_connection_enabled = true;
-bool SMSNetworkManager::data_state_known = false;
+ObservedDataState SMSNetworkManager::dataConnectionState = ObservedDataState::Unknown;
+// A confirmed detach can satisfy an OFF policy without a known CID 1 state.
+static ObservedDataState cachedCid1 = ObservedDataState::Unknown;
 bool SMSNetworkManager::data_suspended_for_roaming = false;
 static unsigned long last_roaming_alert_ms = 0;
 static bool pending_roaming_alert = false;
@@ -43,17 +44,6 @@ static bool responseHasOk(const String& response) {
   return classifyAtResult(terminal.c_str()) == AtResult::Ok;
 }
 
-static bool responseHasCgattState(const String& response, bool attached) {
-  return response.indexOf(attached ? "+CGATT: 1" : "+CGATT: 0") >= 0 ||
-         response.indexOf(attached ? "+CGATT:1" : "+CGATT:0") >= 0;
-}
-
-static bool responseHasCgactState(const String& response, int cid, bool active) {
-  String patternA = "+CGACT: " + String(cid) + "," + String(active ? 1 : 0);
-  String patternB = "+CGACT:" + String(cid) + "," + String(active ? 1 : 0);
-  return response.indexOf(patternA) >= 0 || response.indexOf(patternB) >= 0;
-}
-
 static bool isCidActiveCounterError(const String& response) {
   return response.indexOf("CID active counter value greater than ZERO") >= 0;
 }
@@ -69,9 +59,10 @@ static bool queryDataStateSnapshot(ObservedDataState& attached, ObservedDataStat
   if (deferIfModemBusy(cgactResp)) return false;
 
   attached = responseHasOk(cgattResp) ?
-      observedDataState(responseHasCgattState(cgattResp, true), responseHasCgattState(cgattResp, false)) : ObservedDataState::Unknown;
+      parseDataObservation(cgattResp.c_str(), DataQuery::Attachment) : ObservedDataState::Unknown;
   cid1Active = responseHasOk(cgactResp) ?
-      observedDataState(responseHasCgactState(cgactResp, 1, true), responseHasCgactState(cgactResp, 1, false)) : ObservedDataState::Unknown;
+      parseDataObservation(cgactResp.c_str(), DataQuery::Cid1) : ObservedDataState::Unknown;
+  cachedCid1 = cid1Active;
 
   snapshot = "CGATT=";
   snapshot += attached == ObservedDataState::Unknown ? "unknown" : attached == ObservedDataState::On ? "1" : "0";
@@ -90,25 +81,21 @@ static bool hasOperatorInfo(const SystemStatus& status) {
   return hasCurrent && hasHome;
 }
 
-static int normalizeDataPolicy(int policy) {
-  if (policy < DATA_POLICY_ALWAYS_OFF || policy > DATA_POLICY_ALWAYS_ON) {
-    return DATA_POLICY_ROAMING_ONLY;
-  }
-  return policy;
+ObservedDataState SMSNetworkManager::cid1State() {
+  return simState == SIM_STATE_READY ? cachedCid1 : ObservedDataState::Unknown;
 }
 
-static bool shouldEnableDataForPolicy(const SystemStatus& status) {
-  return dataPolicyAllowsActivation(normalizeDataPolicy(config.network.dataPolicy),
-                                    status.csRegistered || status.epsRegistered, status.isRoaming,
-                                    config.network.autoDisableDataRoaming, config.network.allowSmsDataRoaming);
+bool SMSNetworkManager::activationAllowed(const SystemStatus& status) {
+  return simState == SIM_STATE_READY && dataPolicyAllowsActivation(config.network.dataPolicy,
+      status.csRegistered || status.epsRegistered, status.isRoaming,
+      config.network.autoDisableDataRoaming, config.network.allowSmsDataRoaming);
 }
 
 void SMSNetworkManager::initNetwork() {
   LOGI("NETWORK", "network_init");
   last_roaming_status = false;
   last_check_time = 0;
-  data_connection_enabled = false;
-  data_state_known = false;
+  dataConnectionState = cachedCid1 = ObservedDataState::Unknown;
   data_suspended_for_roaming = false;
   last_roaming_alert_ms = 0;
   pending_roaming_alert = false;
@@ -130,7 +117,7 @@ NetworkInfo SMSNetworkManager::getNetworkInfo() {
   info.home_operator_name = sysStatus.homeOperatorName;
   info.network_type = sysStatus.networkType;
   info.is_roaming = sysStatus.isRoaming;
-  info.data_enabled = data_state_known && data_connection_enabled;
+  info.data_enabled = dataConnectionState == ObservedDataState::On;
   
   // 使用默认值，避免AT命令调用
   info.operator_code = sysStatus.operatorCode;
@@ -143,7 +130,6 @@ bool SMSNetworkManager::detectRoaming() {
   // 使用系统状态管理器的缓存状态，避免重复AT命令
   SystemStatus sysStatus = systemStatus.getStatus();
   bool isRoaming = sysStatus.isRoaming;
-  bool allowRoamingDataControl = config.network.autoDisableDataRoaming && !config.network.allowSmsDataRoaming;
   unsigned long now = millis();
 
   // 未注册时不触发漫游变更，避免误报
@@ -161,19 +147,15 @@ bool SMSNetworkManager::detectRoaming() {
       pending_roaming_alert = config.network.roamingAlertEnabled;
       pending_roaming_since_ms = now;
       
-      if (allowRoamingDataControl) {
-        if (!data_suspended_for_roaming) {
-          if (setDataConnection(false)) {
-            data_suspended_for_roaming = true;
-            LOGI("ROAM", "roam_data_disabled");
-          }
-        }
+      if (!activationAllowed(sysStatus) && !data_suspended_for_roaming && setDataConnection(false)) {
+        data_suspended_for_roaming = true;
+        LOGI("ROAM", "roam_data_disabled");
       }
     } else {
       LOGI("NETWORK", "network_roaming_end");
       pending_roaming_alert = false;
-      if (data_suspended_for_roaming && allowRoamingDataControl) {
-        if (shouldEnableDataForPolicy(sysStatus)) {
+      if (data_suspended_for_roaming) {
+        if (activationAllowed(sysStatus)) {
           bool restored = setDataConnection(true);
           if (restored) {
             LOGI("ROAM", "roam_data_restored");
@@ -238,24 +220,18 @@ bool SMSNetworkManager::setDataConnection(bool enable) {
     deferNetworkMaintenance();
     return false;
   }
+  if (enable && !activationAllowed(systemStatus.getStatus())) return false;
   if (enable && !isPdpConfigurationReady()) {
-    data_state_known = false;
+    dataConnectionState = ObservedDataState::Unknown;
     logManager.addLog(LOG_WARN, "DATA", "PDP configuration not acknowledged; activation deferred");
     return false;
   }
-  if (data_state_known && enable == data_connection_enabled) {
+  const ObservedDataState desired = enable ? ObservedDataState::On : ObservedDataState::Off;
+  if (dataConnectionState == desired) {
     LOGD("DATA", "data_state_no_change", enable ? "ON" : "OFF");
     return true;
   }
 
-  if (enable && config.network.autoDisableDataRoaming && !config.network.allowSmsDataRoaming) {
-    SystemStatus sysStatus = systemStatus.getStatus();
-    if (sysStatus.isRoaming) {
-      LOGW("DATA", "data_roaming_block");
-      return false;
-    }
-  }
-  
   String cmdResult;
   String stateSnapshot;
   if (!enable) {
@@ -271,7 +247,9 @@ bool SMSNetworkManager::setDataConnection(bool enable) {
   }
   
   bool success = responseHasOk(cmdResult);
-  if (!success) {
+  if (success) {
+    cachedCid1 = desired; // CGACT for CID 1 acknowledged
+  } else {
     ObservedDataState attached = ObservedDataState::Unknown;
     ObservedDataState cid1Active = ObservedDataState::Unknown;
     if (!queryDataStateSnapshot(attached, cid1Active, stateSnapshot)) return false;
@@ -288,11 +266,10 @@ bool SMSNetworkManager::setDataConnection(bool enable) {
   }
 
   if (success) {
-    data_connection_enabled = enable;
-    data_state_known = true;
+    dataConnectionState = desired;
     LOGI("DATA", enable ? "data_enabled" : "data_disabled");
   } else {
-    data_state_known = false;
+    dataConnectionState = ObservedDataState::Unknown;
     LOGE("DATA", "data_switch_fail", cmdResult.c_str());
   }
 
@@ -347,7 +324,7 @@ void SMSNetworkManager::checkNetworkStatus() {
   }
   
   SystemStatus sysStatus = systemStatus.getStatus();
-  bool shouldEnableData = shouldEnableDataForPolicy(sysStatus);
+  bool shouldEnableData = activationAllowed(sysStatus);
   
   // 检查信号强度
   if (sysStatus.signalStrength == -999) {
@@ -367,11 +344,11 @@ void SMSNetworkManager::checkNetworkStatus() {
   }
   
   if (!shouldEnableData) {
-    if (!data_state_known || data_connection_enabled) {
+    if (dataConnectionState != ObservedDataState::Off) {
       setDataConnection(false);
     }
   } else {
-    if (!data_state_known || !data_connection_enabled) {
+    if (dataConnectionState != ObservedDataState::On) {
       setDataConnection(true);
     } else {
       // 检查数据连接（减少频率）
@@ -381,7 +358,7 @@ void SMSNetworkManager::checkNetworkStatus() {
         String snapshot;
         if (!queryDataStateSnapshot(attached, active, snapshot)) return;
         if (!dataTransitionConfirmed(true, attached, active)) {
-          data_state_known = false;
+          dataConnectionState = ObservedDataState::Unknown;
           setDataConnection(true);
         }
         lastDataCheckMs = now;

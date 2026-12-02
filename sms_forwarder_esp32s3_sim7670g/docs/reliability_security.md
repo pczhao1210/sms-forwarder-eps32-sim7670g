@@ -23,6 +23,8 @@ Each notification snapshots only provider, TLS and watchdog settings, not the Wi
 
 System alerts and reports have bounded in-memory retries. Their jobs are not a flash-backed outbox. Daily reports catch up later on the same date; weekly reports catch up later on Monday. Each uses the local date checked by the scheduler. A date is marked sent only after delivery and a successful statistics save. A backward clock adjustment does not schedule another report for a date at or before that marker. A reboot can still retry a report whose remote delivery preceded its durable marker. Report counters remain cumulative.
 
+Statistics start at zero only if the primary, backup, temporary and quarantined files are **all confirmed absent**. As with configuration, a transient stat/open/read/allocation failure is not permission to load an older candidate or overwrite either copy. Until the baseline is known, SMS delivery continues and new counts stay in RAM, but statistics writes, resets and report scheduling are suspended. The firmware retries recovery up to three times, at least 30 seconds apart. On success it merges the new counts once, retaining the most recent SMS, elapsed uptime and saved report dates. If recovery still fails, back up the flash, repair the storage and restart. Increments held only in RAM do not survive a power loss. The statistics endpoint returns 503 while unavailable; the SMS list and forward-status endpoints remain usable and mark their counters with `stats.ready:false` and `statisticsReady:false`, respectively.
+
 `POST /api/test/notification` returns HTTP 202 with `{ "id": 1, "complete": false }`. Authenticated `GET /api/test/notification?id=1` returns `complete`, named channel `results`, `total`, and `success`. Only the latest test is retained; a second test is rejected while one is outstanding. The Web UI polls this endpoint without blocking UART processing.
 
 ## Manual Time Sync
@@ -55,7 +57,9 @@ Only confirmed absence of **all** configuration candidates permits writing first
 
 Sensitive form fields use an action parameter named `<field>Action`. For example, `barkKeyAction` accepts `keep`, `replace`, or `clear`. `replace` requires a nonempty value in `barkKey`; `clear` removes the saved value. For older clients without an action parameter, a nonempty value replaces and an absent/empty value keeps the existing value. To clear intentionally, send the explicit action. The current UI exposes all three actions.
 
-Notification toggle parameters are parsed by value. `true`, `1`, and `on` enable; `false`, `0`, and `off` disable. Missing toggles are false. All six unchecked channels therefore remain disabled even if their credentials are retained. An enabled Telegram configuration requires both token and chat ID.
+Configuration form checkboxes are parsed by value. `true`, `1`, and `on` enable; `false`, `0`, and `off` disable. Missing checkboxes are unchecked; an invalid value rejects the entire save. This applies to WiFi DNS, notifications, LEDs, battery, network, filters and system settings (including Web authentication). It does not change the keep/replace/clear semantics for credentials. The LED setting controls the firmware's RGB output, not every indicator on the board.
+
+All six unchecked notification channels stay disabled even when credentials are retained. When enabling a channel, supply its required credentials and endpoint or keep their saved values. A Bark/ServerChan URL may be cleared while disabling that channel, but **not** while enabling it: a retained private key is never redirected to a public fallback. Telegram retains its existing default API host when its optional base URL is empty; token and chat ID are still required. `/api/forward-status` lists all enabled platforms; notification test results report the channels in the job snapshot, not subsequent changes to the form.
 
 ## Verified HTTPS
 
@@ -116,6 +120,8 @@ See [Caddy's ACME issuer documentation](https://caddyserver.com/docs/caddyfile/d
 ## Network And Power
 
 Saving network settings returns `restartRequired: true`. The SIM reset action requests serialized modem reinitialization, rather than claiming an immediate change while a transaction owns the UART. Data activation waits for registration/roaming policy and successful APN/authentication acknowledgements. CS and EPS registration are tracked separately: roaming in either domain counts, and a failed query does not clear that domain's last observation. An unknown query result is not treated as proof that data is off. The firmware does not issue `CGATT=0` to disable data because that can disrupt LTE SMS registration.
+
+Both status endpoints retain `dataPolicy` and `dataAttached`. `dataActivationAllowed` uses the same registration/roaming decision as network maintenance; it is **permission**, not an acknowledgement from the modem. `dataAttachmentKnown` qualifies the cached `CGATT` value. `dataContextActive` is the last acknowledged/observed CID 1 state (`true`, `false`, or `null` for unknown). A detach can satisfy an off policy without providing a CID observation. Reading the dashboard does not send AT commands. WiFi is the notification transport regardless of these fields.
 
 PDP credentials use PAP when an APN username is supplied. SIM767XX `AT+CGAUTH` write syntax places the password before the username: `AT+CGAUTH=1,1,"password","username"`. Empty credentials send `AT+CGAUTH=1,0`. Values are limited to 64 printable ASCII bytes and cannot contain quotes or backslashes. CHAP selection is not exposed. Reference: [SIM767XX AT Command Manual V1.01, section 5.2.10](https://files.waveshare.com/wiki/ESP32-S3-SIM7670G-4G/SIM767XX_Series_AT_Command_Manual_V1.01.pdf).
 

@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include "sim7670g_manager.h"
+#include "network_policy.h"
 
 // 前向声明
 class SystemStatusManager;
@@ -23,6 +24,8 @@ class SMSNetworkManager {
 public:
   static void initNetwork();
   static NetworkInfo getNetworkInfo();
+  static bool activationAllowed(const SystemStatus& status);
+  static ObservedDataState cid1State(); // cache only, never polls the UART
   static void checkNetworkStatus();
   static bool detectRoaming();
   static bool setDataConnection(bool enable);
@@ -34,10 +37,8 @@ public:
 private:
   static bool last_roaming_status;
   static unsigned long last_check_time;
-  static bool data_connection_enabled;
-  static bool data_state_known;
+  static ObservedDataState dataConnectionState;
   static bool data_suspended_for_roaming;
-  static const unsigned long CHECK_INTERVAL = 300000; // 5分钟检查一次
 };
 
 extern SMSNetworkManager networkManager;

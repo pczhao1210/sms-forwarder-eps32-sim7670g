@@ -34,7 +34,8 @@ int initCmdIndex = 0;
 int atRetryCount = 0;
 int cmdRetryCount = 0;
 bool waitingForResponse = false;
-String rxBuffer = "";
+static String rxBuffer;
+static bool rxLineComplete = false;
 static bool smsSending = false;
 static const int MAX_NETWORK_CONFIG_CMDS = 6;
 static String networkConfigCmds[MAX_NETWORK_CONFIG_CMDS];
@@ -293,16 +294,15 @@ static String currentNetworkConfigCommand() {
   return networkConfigCmds[networkConfigCmdIndex - 1];
 }
 
-void processLine(String line) {
-  line.trim();
-  if (line.length() == 0) return;
-  
+static void processLine(const String& line) {
   // 输出串口返回消息，PDU载荷只记录长度，避免短信正文进入日志
-  String lineForLog = redactPdpCredentials(line.c_str()).c_str();
+  String lineForLog;
   if (isLikelyPduPayloadLine(line)) {
     lineForLog = "[pdu len=";
     lineForLog += String(line.length());
     lineForLog += "]";
+  } else {
+    lineForLog = redactPdpCredentials(line.c_str()).c_str();
   }
   logManager.addLog(LOG_DEBUG, "AT_RX", lineForLog);
   if (processSmsUrc(line) || processSmsInboxResponse(line)) return;
@@ -423,32 +423,47 @@ void processLine(String line) {
       LOGD("PING", "ping_line", line.c_str());
     }
   }
-  
+}
 
+enum class UartFrame { Pending, Line, Prompt, Overflow };
+
+// Both UART owners finish the same partial line; switching to a synchronous AT
+// command must not detach the suffix of a +CMTI/+CMT from its prefix.
+static UartFrame nextUartFrame(bool allowPrompt) {
+  // The completed line is borrowed until this call, so its storage can be
+  // reused for the next PDU instead of growing a String byte-by-byte again.
+  if (rxLineComplete) { rxBuffer = ""; rxLineComplete = false; }
+  while (sim7670g.available()) {
+    int byte = sim7670g.read();
+    if (byte < 0) break;
+    char c = static_cast<char>(byte);
+    if (allowPrompt && c == '>' && rxBuffer.isEmpty()) return UartFrame::Prompt;
+    if (c == '\n' || c == '\r') {
+      if (rxBuffer.isEmpty()) continue;
+      rxBuffer.trim();
+      rxLineComplete = true;
+      return UartFrame::Line;
+    }
+    if (rxBuffer.length() >= 1024 || !rxBuffer.concat(c)) return UartFrame::Overflow;
+  }
+  return UartFrame::Pending;
+}
+
+static void abandonUartTransaction() {
+  // Ignore the rest of this stream until reinitialization drains the UART.
+  // In particular, a suffix must never acknowledge a CMGR/CMGD or a new AT.
+  waitingForResponse = false;
+  simResetRequested = true;
+  resetSmsInbox(); // revokes slot ownership and requests a fresh scan
 }
 
 void handleUartRx() {
-  while (sim7670g.available()) {
-    char c = sim7670g.read();
-    rxBuffer += c;
-    
-    if (c == '\n' || c == '\r') {
-      if (rxBuffer.length() > 1) {
-        String line = rxBuffer;
-        line.trim();
-        rxBuffer = "";
-        
-        if (line.length() > 0) {
-          processLine(line);
-        }
-      } else {
-        rxBuffer = "";
-      }
-    }
-    
-    if (rxBuffer.length() > 10240) {
-      rxBuffer = "";
-    }
+  if (simResetRequested && !hasActiveModemTransaction()) return;
+  for (;;) {
+    UartFrame frame = nextUartFrame(false);
+    if (frame == UartFrame::Overflow) abandonUartTransaction();
+    if (frame != UartFrame::Line) return;
+    if (!rxBuffer.isEmpty()) processLine(rxBuffer);
   }
 }
 
@@ -456,7 +471,8 @@ void initSIM7670G() {
   pinMode(SIM7670G_PWR_PIN, OUTPUT);
   pinMode(SIM7670G_RESET_PIN, OUTPUT);
 
-  rxBuffer.reserve(512);
+  rxBuffer = "";
+  rxLineComplete = false;
   resetSmsInbox();
   
   sim7670g.begin(115200, SERIAL_8N1, SIM7670G_RX_PIN, SIM7670G_TX_PIN);
@@ -489,7 +505,6 @@ void simTask() {
     initCmdIndex = 0;
     cmdRetryCount = 0;
     atRetryCount = 0;
-    rxBuffer = "";
     resetNetworkConfigQueue();
     networkManager.initNetwork();
     requestSMSFullScan();
@@ -505,6 +520,7 @@ void simTask() {
       if (millisElapsed(millis(), stateStartMs, 20000UL)) {  // 20秒启动时间
         LOGI("SIM7670G", "sim_at_test_start");
         // 清空串口缓冲区
+        rxBuffer = "";
         while (sim7670g.available()) {
           sim7670g.read();
         }
@@ -529,6 +545,7 @@ void simTask() {
         }
         LOGD("AT_RETRY", "sim_at_retry", String(atRetryCount).c_str());
         // 清空串口缓冲区
+        rxBuffer = "";
         while (sim7670g.available()) {
           sim7670g.read();
         }
@@ -1074,20 +1091,6 @@ static bool buildSmsSubmitPdu(const String& phoneNumber, const String& message, 
   return tpduLengthOut > 0;
 }
 
-static int findModemErrorIndex(const String& response) {
-  int idx = response.indexOf("+CMS ERROR");
-  if (idx >= 0) return idx;
-  idx = response.indexOf("+CME ERROR");
-  if (idx >= 0) return idx;
-  return response.indexOf("ERROR");
-}
-
-static bool responseHasCompleteErrorLine(const String& response) {
-  int idx = findModemErrorIndex(response);
-  if (idx < 0) return false;
-  return response.indexOf('\r', idx) >= 0 || response.indexOf('\n', idx) >= 0;
-}
-
 static String compactAtResponse(String response) {
   response.replace('\r', ' ');
   response.replace('\n', ' ');
@@ -1162,48 +1165,38 @@ static bool waitForSmsExpected(const char* expected, unsigned long timeoutMs, St
   unsigned long startTime = millis();
   bool sawExpected = strcmp(expected, "OK") == 0;
   bool waitingPrompt = strcmp(expected, ">") == 0;
-  String line;
+  bool predatesCommand = !rxLineComplete && !rxBuffer.isEmpty();
   while (!millisElapsed(millis(), startTime, timeoutMs)) {
-    while (sim7670g.available()) {
-      char value = static_cast<char>(sim7670g.read());
-      if (waitingPrompt && value == '>' && line.isEmpty()) {
-        responseOut += '>';
-        return true;
-      }
-      if (value == '\r' || value == '\n') {
-        line.trim();
-        if (!line.isEmpty() && !processSmsUrc(line)) {
-          if (responseOut.length() + line.length() + 1 > MAX_SMS_BUFFER_SIZE) {
-            simResetRequested = true;
-            requestSMSFullScan();
-            return false;
-          }
-          responseOut += line + "\n";
-          AtResult result = classifyAtResult(line.c_str());
-          if (result == AtResult::Error) return false;
-          if (line.startsWith(expected)) sawExpected = true;
-          if (result == AtResult::Ok) return sawExpected;
-        }
-        line = "";
-      } else if (line.length() < 1024) {
-        line += value;
-      } else {
-        simResetRequested = true;
-        requestSMSFullScan();
-        return false;
-      }
+    UartFrame frame = nextUartFrame(waitingPrompt);
+    if (frame == UartFrame::Overflow) break;
+    if (frame == UartFrame::Prompt) {
+      responseOut += '>';
+      return true;
+    }
+    if (frame == UartFrame::Line) {
+      const String& line = rxBuffer;
+      bool oldLine = predatesCommand;
+      predatesCommand = false;
+      if (line.isEmpty() || processSmsUrc(line) || oldLine) continue;
+      if (responseOut.length() + line.length() + 1 > MAX_SMS_BUFFER_SIZE ||
+          !responseOut.concat(line) || !responseOut.concat('\n')) break;
+      AtResult result = classifyAtResult(line.c_str());
+      if (result == AtResult::Error) return false;
+      if (line.startsWith(expected)) sawExpected = true;
+      if (result == AtResult::Ok) return sawExpected;
+      continue;
     }
     watchdogManager.feedWatchdog();
     delay(10);
   }
-  simResetRequested = true;
-  requestSMSFullScan();
+  abandonUartTransaction();
   return false;
 }
 
 static bool waitForSmsResponse(const char* command, const char* expected, unsigned long timeoutMs, String& responseOut) {
   if (simResetRequested) return false;
   handleUartRx();
+  if (simResetRequested) return false;
   if (config.debug.atCommandEcho) {
     logManager.addLog(LOG_DEBUG, "AT_TX", command);
   }
@@ -1304,7 +1297,7 @@ void SystemStatusManager::initStatus() {
   status.signalStrength = -999;
   status.simReady = false;
   status.clearRegistration();
-  status.dataAttached = false;
+  status.dataAttachmentKnown = status.dataAttached = false;
   status.operatorName = "Unknown";
   status.operatorCode = "Unknown";
   status.homeOperatorName = "Unknown";
@@ -1322,7 +1315,7 @@ void SystemStatusManager::updateStatus() {
   if (simState != SIM_STATE_READY) {
     status.simReady = false;
     status.clearRegistration();
-    status.dataAttached = false;
+    status.dataAttachmentKnown = status.dataAttached = false;
     status.signalStrength = -999;
     return;
   }
@@ -1355,7 +1348,7 @@ void SystemStatusManager::refreshAllStatus() {
   } else {
     status.simReady = false;
     status.clearRegistration();
-    status.dataAttached = false;
+    status.dataAttachmentKnown = status.dataAttached = false;
     status.signalStrength = -999;
     status.lastUpdate = millis();
   }
@@ -1481,18 +1474,16 @@ void SystemStatusManager::queryNetworkStatus() {
 
 void SystemStatusManager::queryDataStatus() {
   if (simState != SIM_STATE_READY) {
-    status.dataAttached = false;
+    status.dataAttachmentKnown = status.dataAttached = false;
     return;
   }
   String response;
   if (!queryStatusResponse("AT+CGATT?", response)) return;
-  int prefix = response.indexOf("+CGATT:");
-  if (prefix < 0) return;
-  int lineEnd = response.indexOf('\n', prefix);
-  String value = response.substring(prefix + 7, lineEnd < 0 ? response.length() : lineEnd);
-  value.trim();
-  if (value == "1") status.dataAttached = true;
-  else if (value == "0") status.dataAttached = false;
+  ObservedDataState observation = parseDataObservation(response.c_str(), DataQuery::Attachment);
+  if (observation != ObservedDataState::Unknown) {
+    status.dataAttached = observation == ObservedDataState::On;
+    status.dataAttachmentKnown = true;
+  }
 }
 
 void SystemStatusManager::queryOperatorInfo() {

@@ -50,21 +50,22 @@ struct {
     return persist;
   }
 } smsStorage;
-struct { void feedWatchdog() {} } watchdogManager;
-bool isNotificationJobCanceled(int) { return false; }
+int feeds = 0, cancelAfter = -1;
+struct { void feedWatchdog() { ++feeds; } } watchdogManager;
+std::vector<int> calls;
+bool isNotificationJobCanceled(int) { return static_cast<int>(calls.size()) == cancelAfter; }
+bool attempt(int channel) { calls.push_back(channel); return channel % 2 == 0; }
 struct NotificationManager {
   static bool hasPendingWork();
   static bool sendToBark(const String&, const String&, const NotificationSettings& settings) {
     usedKey = settings.bark.key;
     usedHandshakeSeconds = settings.tls.handshakeTimeoutSeconds;
-    return true;
+    return attempt(0);
   }
-  static bool sendToServerChan(const String&, const String&, const NotificationSettings&) { return false; }
-  static bool sendToTelegram(const String&, const String&, const NotificationSettings&) { return false; }
-  static bool sendToDingTalk(const String&, const String&, const NotificationSettings&) { return false; }
-  static bool sendToFeishu(const String&, const String&, const NotificationSettings&) { return false; }
-  static bool sendToCustom(const String&, const String&, const NotificationSettings&) { return false; }
+  ${['ServerChan','Telegram','DingTalk','Feishu','Custom'].map((name, i) => `static bool sendTo${name}(const String&, const String&, const NotificationSettings&) { return attempt(${i+1}); }`).join('\n')}
 };
+#define NOTIFICATION_MANAGER_H
+#include "${path.join(root, 'notification_channels.cpp')}"
 ${extractFunction(source, 'static bool enqueueNotificationJob(')}
 ${extractFunction(source, 'static NotificationResult executeNotificationJob(const NotificationJob& job) {')}
 ${extractFunction(source, 'bool NotificationManager::hasPendingWork()')}
@@ -83,6 +84,20 @@ int main() {
   assert(usedKey == "old-key");
   assert(usedHandshakeSeconds == 20);
   assert(result.totalCount == 1 && result.successCount == 1 && result.success);
+  assert(result.enabledMask == 1 && result.successMask == 1);
+  config.bark.enabled = config.serverChan.enabled = config.telegram.enabled = config.dingtalk.enabled = config.feishu.enabled = config.custom.enabled = true;
+  NotificationJob all;
+  all.settings = std::make_shared<const NotificationSettings>(config);
+  calls.clear(); feeds = 0;
+  auto test = executeNotificationJob(all);
+  assert((calls == std::vector<int>{0,1,2,3,4,5}) && feeds >= 6);
+  assert(test.totalCount == 6 && test.enabledMask == 63 && test.successCount == 3 && test.successMask == 21);
+  for (cancelAfter = 0; cancelAfter < 6; cancelAfter++) {
+    calls.clear();
+    auto canceled = executeNotificationJob(all);
+    assert(canceled.canceled && canceled.totalCount == cancelAfter && canceled.enabledMask == (1 << cancelAfter) - 1);
+  }
+  cancelAfter = -1;
   assert(!NotificationManager::hasPendingWork());
   notificationQueueMutex = 1;
   assert(!NotificationManager::hasPendingWork());

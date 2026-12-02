@@ -27,6 +27,7 @@ public:
   static void incrementRetries();
   static void updateLastSMS(const String& sender);
   static Statistics getStatistics();
+  static bool isReady();  // Saved baseline and report markers are known.
   static bool wasDailyReportSent(int32_t dateKey);
   static bool wasWeeklyReportSent(int32_t dateKey);
   static bool markDailyReportSent(int32_t dateKey);
@@ -38,6 +39,8 @@ public:
   
 private:
   static Statistics stats;
+  static bool recoverBaseline();
+  static bool markReportSent(int32_t& marker, int32_t dateKey);
 };
 
 extern StatisticsManager statisticsManager;

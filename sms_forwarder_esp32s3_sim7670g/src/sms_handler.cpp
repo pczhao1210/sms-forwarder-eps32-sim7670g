@@ -78,7 +78,6 @@ static uint32_t decodeWindows1252Byte(uint8_t byteValue);
 
 std::map<String, std::map<int, std::map<int, LongSMSFragment>>> longSMSBuffer;
 static const unsigned long LONG_SMS_FRAGMENT_TIMEOUT_MS = 5UL * 60UL * 1000UL;
-static const int MAX_CMT_SESSION_PARTS = 12;
 
 void handleStoredPdu(const String& pdu, SmsSlot slot) {
   handleReceivedPDU(pdu, slot);
@@ -899,86 +898,6 @@ CMTData parseCMTData(const String& cmtData) {
   return result;
 }
 
-// 长短信会话管理
-struct CMTSession {
-  bool used;
-  String key;
-  uint16_t ref;
-  String sender;
-  uint8_t total;
-  uint8_t received;
-  String parts[MAX_CMT_SESSION_PARTS];
-  unsigned long lastSeen;
-};
-
-CMTSession cmtSessions[6];
-
-// 存储分片并尝试拼接
-String storeSegmentAndAssemble(const String& sender, uint16_t ref, uint8_t total, uint8_t seq, const String& payloadText) {
-  cleanupLongSMSBuffers();
-
-  if (total == 0 || total > MAX_CMT_SESSION_PARTS || seq == 0 || seq > total) {
-    LOGW("LONG_SMS", "long_sms_parse_fail");
-    return "";
-  }
-
-  String key = sender + ":" + String(ref);
-  int idx = -1;
-  
-  // 找已有会话
-  for (int i = 0; i < 6; ++i) {
-    if (cmtSessions[i].used && cmtSessions[i].key == key) {
-      idx = i;
-      break;
-    }
-  }
-  
-  // 找空槽
-  if (idx == -1) {
-    for (int i = 0; i < 6; ++i) {
-      if (!cmtSessions[i].used) {
-        idx = i;
-        break;
-      }
-    }
-  }
-  
-  if (idx == -1) return ""; // 无可用槽
-  
-  // 初始化新会话
-  if (!cmtSessions[idx].used) {
-    cmtSessions[idx].used = true;
-    cmtSessions[idx].key = key;
-    cmtSessions[idx].ref = ref;
-    cmtSessions[idx].sender = sender;
-    cmtSessions[idx].total = total;
-    cmtSessions[idx].received = 0;
-    for (int partIndex = 0; partIndex < MAX_CMT_SESSION_PARTS; ++partIndex) {
-      cmtSessions[idx].parts[partIndex] = "";
-    }
-  }
-  
-  // 存储分片
-  if (cmtSessions[idx].parts[seq-1].length() == 0) {
-    cmtSessions[idx].parts[seq-1] = payloadText;
-    cmtSessions[idx].received++;
-  }
-  cmtSessions[idx].lastSeen = millis();
-  
-  // 检查是否收齐
-  if (cmtSessions[idx].received >= cmtSessions[idx].total) {
-    String full = "";
-    for (int p = 0; p < cmtSessions[idx].total; ++p) {
-      full += cmtSessions[idx].parts[p];
-    }
-    // 释放会话
-    cmtSessions[idx].used = false;
-    return full;
-  }
-  
-  return ""; // 未收齐
-}
-
 // 处理CMT PDU数据
 static void handleReceivedPDU(const String& pduHex, SmsSlot slot, bool listEntry) {
   // 从PDU解析所有信息
@@ -1075,18 +994,4 @@ void cleanupLongSMSBuffers() {
     }
   }
 
-  for (int sessionIndex = 0; sessionIndex < 6; sessionIndex++) {
-    if (cmtSessions[sessionIndex].used &&
-        now - cmtSessions[sessionIndex].lastSeen >= LONG_SMS_FRAGMENT_TIMEOUT_MS) {
-      LOGW("LONG_SMS", "long_sms_wait_more");
-      cmtSessions[sessionIndex].used = false;
-      cmtSessions[sessionIndex].key = "";
-      cmtSessions[sessionIndex].sender = "";
-      cmtSessions[sessionIndex].received = 0;
-      cmtSessions[sessionIndex].total = 0;
-      for (int partIndex = 0; partIndex < MAX_CMT_SESSION_PARTS; partIndex++) {
-        cmtSessions[sessionIndex].parts[partIndex] = "";
-      }
-    }
-  }
 }

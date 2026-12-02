@@ -20,12 +20,20 @@ struct String : std::string {
   String& operator+=(unsigned char value) { append(std::to_string(value)); return *this; }
 #ifdef TEST_STRING_ALLOC_FAILURE
   inline static const char* failAssign = nullptr;
+  inline static bool failReserve = false;
   String& operator=(const char* text) {
     if (failAssign && text && strcmp(text, failAssign) == 0) clear();
     else assign(text ? text : "");
     return *this;
   }
 #endif
+  bool reserve(size_t n) {
+#ifdef TEST_STRING_ALLOC_FAILURE
+    if (failReserve) return false;
+#endif
+    std::string::reserve(n);
+    return true;
+  }
   void toLowerCase() {
     for (char& c : *this) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   }
@@ -38,6 +46,7 @@ struct String : std::string {
   String(Value value) : std::string(std::to_string(value)) {}
   bool isEmpty() const { return empty(); }
   bool concat(const String& value) { append(value); return true; }
+  bool concat(char value) { push_back(value); return true; }
   char charAt(size_t index) const { return at(index); }
   bool startsWith(const char* prefix) const { return compare(0, strlen(prefix), prefix) == 0; }
   bool endsWith(const char* suffix) const {

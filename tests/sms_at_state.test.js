@@ -34,11 +34,11 @@ struct { void initNetwork() {} } networkManager;
 struct { void feedWatchdog() {} } watchdogManager;
 struct { struct { bool atCommandEcho = false; } debug; struct { int dataPolicy = 0; } network; } config;
 struct {
-  std::string input;
+  std::string input, afterSend;
   std::deque<String> commands;
   int available() { return input.size(); }
   char read() { char c = input[0]; input.erase(0, 1); return c; }
-  void println(const String& command) { commands.push_back(command); }
+  void println(const String& command) { commands.push_back(command); input += afterSend; afterSend.clear(); }
   void flush() {}
 } sim7670g;
 uint32_t tick = 0, stateStartMs = 0, cmdSendMs = 0;
@@ -50,8 +50,9 @@ const int INIT_CMD_COUNT = 2, MAX_SMS_BUFFER_SIZE = 10240;
 bool waitingForResponse = false, manualATInProgress = false, smsSending = false, simResetRequested = false;
 bool modemAsyncWorkerActive = false, pdpApnConfigured = false, pdpAuthConfigured = false;
 String rxBuffer;
+bool rxLineComplete = false;
 void changeState(int state) { simState = state; }
-void initSIM7670G() { resetSmsInbox(); simState = SIM_STATE_WAIT_BOOT; }
+void initSIM7670G() { rxLineComplete = false; rxBuffer = ""; sim7670g.input.clear(); resetSmsInbox(); simState = SIM_STATE_WAIT_BOOT; }
 void sendNetworkConfig() { simState = SIM_STATE_READY; }
 void resetNetworkConfigQueue() {}
 String currentNetworkConfigCommand() { return ""; }
@@ -75,9 +76,11 @@ void storePendingCMTSMS(const String& data) { assert(data == pdu); ++direct; }
 void processPendingCMTSMS() {}
 ${extractFunction(handler, 'bool validatePduLength(')}
 #include "${path.join(root, 'sms_inbox.cpp')}"
+${source.slice(source.indexOf('enum class UartFrame'), source.indexOf('void handleUartRx()'))}
 ${['static bool hasActiveModemTransaction()', 'static bool isModemBusyForStatus()', 'bool isModemAvailableForMaintenance()',
-  'void sendAT(const char *cmd)', 'void processLine(String line)', 'void handleUartRx()', 'void simTask()',
-  'static bool waitForSmsExpected(const char* expected, unsigned long timeoutMs, String& responseOut) {']
+  'void sendAT(const char *cmd)', 'static void processLine(const String& line)', 'void handleUartRx()', 'void simTask()',
+  'static bool waitForSmsExpected(const char* expected, unsigned long timeoutMs, String& responseOut) {',
+  'String sendATCommand(const String& command) {']
   .map(sig => extractFunction(source, sig)).join('\n')}
 
 void expect(const char* cmd) {
@@ -174,10 +177,32 @@ int main() {
   step("AT+CMGD=4"); processLine("OK"); quiet();
 
   String response;
+  const std::string indication = "+CMTI: \"SM\",0";
+  for (size_t split = 0; split <= indication.size(); ++split) {
+    resetSmsInbox(); scanRequested = false;
+    sim7670g.input = indication.substr(0, split);
+    sim7670g.afterSend = indication.substr(split) + "\r\n+CSQ: 20,99\r\nOK\r\n";
+    assert(sendATCommand("AT+CSQ") == "+CSQ: 20,99\nOK\n"); expect("AT+CSQ");
+    assert(reads.count == 1 && (reads.slots[0] == SmsSlot{sm,0}) && !scanRequested);
+  }
+  sim7670g.input = "+CM"; sim7670g.afterSend = "T: ,25\r\n" + pdu + "\r\nOK\r\n";
+  assert(sendATCommand("AT") == "OK\n" && direct == 2); expect("AT");
+  sim7670g.input = "O"; sim7670g.afterSend = "K\r\nERROR\r\n";
+  assert(sendATCommand("AT") == "ERROR\n"); expect("AT"); // stale partial terminal is not this command's OK
+  // An entire direct header read by the idle owner claims the UART until its PDU arrives.
+  sim7670g.input = "+CMT: ,25\r\n" + pdu.substring(0, 9);
+  assert(sendATCommand("AT").startsWith("BUSY:") && sim7670g.commands.empty());
+  sim7670g.input = pdu.substring(9) + "\r\n"; handleUartRx(); assert(direct == 3);
   sim7670g.input = "\r\n+CMTI: \"SM\",22\r\n+CMGS: 7\r\nOK\r\n";
   assert(waitForSmsExpected("+CMGS:",50,response) && response.indexOf("CMTI") < 0 && response.indexOf("+CMGS") >= 0);
   sim7670g.input = "+CMS ERROR: 500\r\n"; assert(!waitForSmsExpected("OK",50,response));
   sim7670g.input = "> "; assert(waitForSmsExpected(">",50,response));
+  sim7670g.input = std::string(1025, 'x') + "+CMTI: \"SM\",5\r\nOK\r\n";
+  assert(!waitForSmsExpected("OK",50,response) && simResetRequested && scanRequested);
+  handleUartRx(); assert(reads.count == 0); quiet(); simState = SIM_STATE_READY;
+  sim7670g.input = std::string(1025, 'x') + "OK\r\n+CMTI: \"SM\",5\r\n";
+  assert(sendATCommand("AT").startsWith("BUSY:") && simResetRequested && sim7670g.commands.empty());
+  handleUartRx(); assert(reads.count == 0); quiet(); simState = SIM_STATE_READY;
   tick = UINT32_MAX-10; sim7670g.input.clear(); assert(!waitForSmsExpected("OK",50,response) && simResetRequested);
   quiet(); assert(!smsReceptionConfirmed() && simState == SIM_STATE_WAIT_BOOT);
   simState = SIM_STATE_READY; step("AT+CMGF=0"); processLine("OK"); expect("AT+CNMI?");

@@ -83,12 +83,14 @@ If you forget a custom Web password, send `RESET WEB AUTH` followed by a newline
 - Logs: view, page through or clear recent entries. A failed page leaves the entries on screen; select **View All** again to retry.
 - Debug: AT command testing, WiFi/network diagnostics, LED tests, and manual time sync. Sync runs in the background and reports whether NTP or the modem supplied the time.
 - **Debug → Check SD card**: insert a microSD (TF) card and wait for the result before removing it. The on-demand V1 check mounts the card in the background, reads **whole-card capacity** (not free space), then unmounts. It does not write files, format cards, or probe at boot. A mount failure does not prove a bad card; compare with a known-good FAT32 card. SMS history and configuration stay on internal flash and do not require a card.
+- **Preparing a test card**: use an existing readable FAT32 card, even an empty one. No directories, configuration or firmware files are needed. If reformatting, back up the card first and select FAT32 on a computer. The board's flash partition scheme does not apply to the SD card.
 
 ## Notes
 
 - SMS receive/send uses the SIM7670G modem. Notification delivery uses ESP32 WiFi.
 - Some network configuration AT commands may return `ERROR` or `+CME ERROR` with certain SIM cards, carriers, roaming states, or modem firmware. The firmware retries and skips these commands when needed; this normally does not block SMS forwarding.
-- Use `networkConnected` to check cellular registration and `dataAttached` to check cellular data attachment.
+- The dashboard separates cellular registration, permission to activate data, attachment and the last confirmed state of CID 1. An unknown context is not shown as off. Attachment alone does not mean the context is active or that WiFi notifications can be delivered. Explicit roaming permission counts towards the policy; SMS-only mode still blocks activation.
+- If historical statistics cannot be read, SMS and notification delivery continue. Unknown totals are not displayed as zero; saving/resetting statistics and scheduling daily/weekly reports wait for recovery.
 - Custom DNS can be configured from the web UI. Static IP is only needed when you want to force static IP and DNS together.
 - SMS records and logs are stored locally with bounded retention to protect flash and memory.
 - SIM-backed messages are deleted only after durable local admission. Pending deliveries are protected from history eviction; a full pending store retains new messages on the SIM for a later scan.

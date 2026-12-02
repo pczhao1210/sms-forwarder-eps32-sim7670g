@@ -5,6 +5,7 @@
 #include <ArduinoJson.h>
 
 #include "config_manager.h"
+#include "public_config_json.h"
 #include "battery_manager.h"
 #include "log_manager.h"
 #include "sim7670g_manager.h"
@@ -12,6 +13,8 @@
 #include "web_pages_full.h"
 #include "statistics_manager.h"
 #include "notification_manager.h"
+#include "notification_channels.h"
+#include "network_manager.h"
 #include "retry_manager.h"
 #include "sms_storage.h"
 #include "wifi_manager.h"
@@ -36,8 +39,12 @@ inline void touchActivity() {
 template <typename TDoc>
 static void sendJsonDocument(int code, const TDoc& doc) {
   String payload;
-  serializeJson(doc, payload);
   server.sendHeader("Cache-Control", "no-store");
+  size_t size = measureJson(doc);
+  if (doc.overflowed() || !payload.reserve(size) || serializeJson(doc, payload) != size || payload.length() != size) {
+    server.send(503, "application/json", "{\"success\":false,\"error\":\"response_unavailable\"}");
+    return;
+  }
   server.send(code, "application/json", payload);
 }
 
@@ -146,10 +153,11 @@ static bool readJsonBoolField(const char* key, bool& valueOut) {
   if (deserializeJson(doc, body) != DeserializationError::Ok) {
     return false;
   }
-  JsonVariant value = doc[key];
-  if (value.isNull()) return false;
-  valueOut = value.as<bool>();
-  return true;
+  JsonVariantConst value = doc[key];
+  if (value.is<bool>()) { valueOut = value.as<bool>(); return true; }
+  if (value.is<int>() && (value == 0 || value == 1)) { valueOut = value == 1; return true; }
+  JsonString text = value.as<JsonString>();
+  return !text.isNull() && text.size() == strlen(text.c_str()) && parseBooleanInput(text.c_str(), valueOut);
 }
 
 static void sendRangeError(const char* field, int minValue, int maxValue) {
@@ -250,21 +258,13 @@ static bool readSecretArg(const char* field, const String& current, String& cand
   return true;
 }
 
-static String redactWebParamForLog(const String& name, const String& value) {
-  String lowerName = name;
-  lowerName.toLowerCase();
-  if (lowerName.indexOf("password") >= 0 || lowerName.indexOf("token") >= 0 ||
-      lowerName.indexOf("key") >= 0 || lowerName.indexOf("webhook") >= 0 ||
-      lowerName.indexOf("secret") >= 0 || lowerName.indexOf("chatid") >= 0 ||
-      lowerName.indexOf("url") >= 0 || lowerName.indexOf("apn") >= 0) {
-    return value.isEmpty() ? "" : "[redacted]";
-  }
-  if (lowerName.indexOf("message") >= 0 || lowerName.indexOf("content") >= 0) {
-    String summary = "len=";
-    summary += String(value.length());
-    return summary;
-  }
-  return value;
+// Form checkboxes are absent when unchecked. A posted value must be explicit.
+static bool readFormToggle(const char* field, bool& value) {
+  if (!server.hasArg(field)) { value = false; return true; }
+  String raw = server.arg(field);
+  if (raw.length() && raw.length() == strlen(raw.c_str()) && parseBooleanInput(raw.c_str(), value)) return true;
+  sendAllowedValueError(field);
+  return false;
 }
 
 static String formatOperatorDisplay(const String& code, const String& fallback) {
@@ -345,6 +345,16 @@ void initWebServer() {
   Serial.println("Web server started");
 }
 
+static void addCellularDataStatus(JsonDocument& doc, const SystemStatus& status) {
+  doc["dataPolicy"] = config.network.dataPolicy;
+  doc["dataActivationAllowed"] = networkManager.activationAllowed(status);
+  doc["dataAttached"] = status.dataAttached; // retained for older clients
+  doc["dataAttachmentKnown"] = status.dataAttachmentKnown && simState == SIM_STATE_READY;
+  ObservedDataState cid = networkManager.cid1State();
+  if (cid == ObservedDataState::Unknown) doc["dataContextActive"] = nullptr;
+  else doc["dataContextActive"] = cid == ObservedDataState::On;
+}
+
 void handleGetStatus() {
   touchActivity();
   SystemStatus sysStatus = systemStatus.getStatus();
@@ -367,8 +377,7 @@ void handleGetStatus() {
   doc["smsAvailable"] = sysStatus.networkConnected && smsReceptionConfirmed();
   doc["csRegistered"] = sysStatus.csRegistered;
   doc["epsRegistered"] = sysStatus.epsRegistered;
-  doc["dataAttached"] = sysStatus.dataAttached;
-  doc["dataPolicy"] = config.network.dataPolicy;
+  addCellularDataStatus(doc, sysStatus);
   doc["wifiConnected"] = (WiFi.status() == WL_CONNECTED);
   doc["wifiRssi"] = WiFi.RSSI();
   doc["wifiIp"] = WiFi.localIP().toString();
@@ -391,7 +400,7 @@ void handleGetStatus() {
 void handleGetConfig() {
   touchActivity();
   DynamicJsonDocument doc(16384);
-  deserializeJson(doc, exportConfigAsJson(false, false));
+  populatePublicConfig(doc);
   JsonObject wifi = doc["wifi"].as<JsonObject>();
   wifi["dns1Current"] = WiFi.dnsIP(0).toString();
   IPAddress dns2 = WiFi.dnsIP(1);
@@ -413,8 +422,8 @@ void handleSetConfig() {
     Config candidate = config;
     candidate.wifi.ssid = ssid;
     candidate.wifi.password = password;
-    candidate.wifi.useCustomDns = (server.arg("useCustomDns") == "true");
-    candidate.wifi.forceStaticDns = (server.arg("forceStaticDns") == "true");
+    if (!readFormToggle("useCustomDns", candidate.wifi.useCustomDns) ||
+        !readFormToggle("forceStaticDns", candidate.wifi.forceStaticDns)) return;
     candidate.wifi.staticIp = server.arg("staticIp");
     candidate.wifi.staticGateway = server.arg("staticGateway");
     candidate.wifi.staticSubnet = server.arg("staticSubnet");
@@ -662,6 +671,10 @@ void handleGetVersion() {
 
 void handleGetStatistics() {
   touchActivity();
+  if (!statisticsManager.isReady()) {
+    server.send(503, "application/json", jsonError("web_err_stats_unavailable"));
+    return;
+  }
   Statistics stats = statisticsManager.getStatistics();
   DynamicJsonDocument doc(256);
   doc["totalSMSReceived"] = stats.totalSMSReceived;
@@ -676,6 +689,10 @@ void handleGetStatistics() {
 
 void handleResetStatistics() {
   touchActivity();
+  if (!statisticsManager.isReady()) {
+    server.send(503, "application/json", jsonError("web_err_stats_unavailable"));
+    return;
+  }
   if (!statisticsManager.resetStatistics()) {
     server.send(500, "application/json", "{\"success\":false,\"error\":\"statistics_save_failed\"}");
     return;
@@ -729,15 +746,10 @@ static bool requireTlsWatchdogBudget(int handshakeSeconds, int watchdogSeconds) 
 void handleSetNotificationConfig() {
   touchActivity();
   LOGI("WEB", "web_notify_update_start");
-  const char* toggleNames[] = {"bark-enabled", "serverchan-enabled", "telegram-enabled", "dingtalk-enabled", "feishu-enabled", "custom-enabled"};
-  bool enabled[6] = {};
-  for (size_t index = 0; index < 6; index++) {
-    if (server.hasArg(toggleNames[index]) && !parseBooleanInput(server.arg(toggleNames[index]).c_str(), enabled[index])) {
-      sendAllowedValueError(toggleNames[index]);
-      return;
-    }
-  }
   Config candidate = config;
+  for (const auto& channel : notificationChannels) {
+    if (!readFormToggle(channel.formToggle, channel.toggle(candidate))) return;
+  }
   int handshakeSeconds = candidate.tls.handshakeTimeoutSeconds;
   if (!parseBoundedIntArg("tlsHandshakeTimeoutSeconds", kMinTlsHandshakeTimeoutSeconds,
                          kMaxTlsHandshakeTimeoutSeconds, handshakeSeconds)) return;
@@ -754,16 +766,23 @@ void handleSetNotificationConfig() {
       !readSecretArg("feishuWebhook", config.feishu.webhook, candidate.feishu.webhook, 2048) ||
       !readSecretArg("customUrl", config.custom.url, candidate.custom.url, 2048) ||
       !readSecretArg("customKey", config.custom.key, candidate.custom.key, 512)) return;
-  if (enabled[2] && (candidate.telegram.token.isEmpty() || candidate.telegram.chatId.isEmpty())) {
-    sendAllowedValueError("telegramChatId");
-    return;
-  }
-  const String* urls[] = {&candidate.bark.url, &candidate.serverChan.url, &candidate.telegram.url,
-                         &candidate.dingtalk.webhook, &candidate.feishu.webhook, &candidate.custom.url};
-  for (const String* url : urls) {
+  struct Field { const char* name; const String& value; bool required; bool url; };
+  const Field fields[] = {
+    {"barkUrl", candidate.bark.url, candidate.bark.enabled, true},
+    {"barkKey", candidate.bark.key, candidate.bark.enabled, false},
+    {"serverChanUrl", candidate.serverChan.url, candidate.serverChan.enabled, true},
+    {"serverChanKey", candidate.serverChan.key, candidate.serverChan.enabled, false},
+    {"telegramUrl", candidate.telegram.url, false, true}, // documented API default
+    {"telegramToken", candidate.telegram.token, candidate.telegram.enabled, false},
+    {"telegramChatId", candidate.telegram.chatId, candidate.telegram.enabled, false},
+    {"dingtalkWebhook", candidate.dingtalk.webhook, candidate.dingtalk.enabled, true},
+    {"feishuWebhook", candidate.feishu.webhook, candidate.feishu.enabled, true},
+    {"customUrl", candidate.custom.url, candidate.custom.enabled, true},
+  };
+  for (const auto& field : fields) {
     HttpEndpoint endpoint;
-    if (!url->isEmpty() && !parseHttpEndpoint(url->c_str(), endpoint)) {
-      sendAllowedValueError("url");
+    if (field.value.isEmpty() ? field.required : (field.url && !parseHttpEndpoint(field.value.c_str(), endpoint))) {
+      sendAllowedValueError(field.name);
       return;
     }
   }
@@ -776,21 +795,6 @@ void handleSetNotificationConfig() {
       return;
     }
   }
-  
-  // Debug: log all params / 调试：打印所有参数
-  for (int i = 0; i < server.args(); i++) {
-    String redactedValue = redactWebParamForLog(server.argName(i), server.arg(i));
-    LOGD("WEB", "web_param", server.argName(i).c_str(), redactedValue.c_str());
-  }
-  
-  candidate.bark.enabled = enabled[0] && !candidate.bark.key.isEmpty();
-  candidate.serverChan.enabled = enabled[1] && !candidate.serverChan.key.isEmpty();
-  candidate.telegram.enabled = enabled[2] && !candidate.telegram.token.isEmpty() && !candidate.telegram.chatId.isEmpty();
-  candidate.dingtalk.enabled = enabled[3] && !candidate.dingtalk.webhook.isEmpty();
-  candidate.feishu.enabled = enabled[4] && !candidate.feishu.webhook.isEmpty();
-  candidate.custom.enabled = enabled[5] && !candidate.custom.url.isEmpty();
-  
-  LOGI("WEB", "web_bark_config", candidate.bark.enabled ? i18nGet("bool_true") : i18nGet("bool_false"), "[redacted]");
   
   // Save config / 保存配置
   if (!saveConfigOrSendError(candidate)) return;
@@ -832,13 +836,12 @@ void handleGetNotificationTest() {
   doc["id"] = result.id;
   doc["complete"] = result.complete;
   JsonObject results = doc.createNestedObject("results");
-  const char* names[] = {"bark", "serverChan", "telegram", "dingtalk", "feishu", "custom"};
   int total = 0;
   int successCount = 0;
-  for (size_t channel = 0; channel < 6; channel++) {
-    if (!(result.enabledMask & (1U << channel))) continue;
-    bool success = (result.successMask & (1U << channel)) != 0;
-    results[names[channel]] = success;
+  for (const auto& channel : notificationChannels) {
+    if (!(result.enabledMask & channel.mask)) continue;
+    bool success = (result.successMask & channel.mask) != 0;
+    results[channel.id] = success;
     total++;
     if (success) successCount++;
   }
@@ -861,10 +864,10 @@ void handleSetBatteryConfig() {
   Config candidate = config;
   candidate.battery.lowThreshold = lowThreshold;
   candidate.battery.criticalThreshold = criticalThreshold;
-  candidate.battery.alertEnabled = server.hasArg("battery-alert-enabled");
-  candidate.battery.lowBatteryAlertEnabled = server.hasArg("low-battery-alert-enabled");
-  candidate.battery.chargingAlertEnabled = server.hasArg("charging-alert-enabled");
-  candidate.battery.fullChargeAlertEnabled = server.hasArg("full-charge-alert-enabled");
+  if (!readFormToggle("battery-alert-enabled", candidate.battery.alertEnabled) ||
+      !readFormToggle("low-battery-alert-enabled", candidate.battery.lowBatteryAlertEnabled) ||
+      !readFormToggle("charging-alert-enabled", candidate.battery.chargingAlertEnabled) ||
+      !readFormToggle("full-charge-alert-enabled", candidate.battery.fullChargeAlertEnabled)) return;
   
   if (!saveConfigOrSendError(candidate)) return;
   LOGI("WEB", "web_battery_updated");
@@ -881,16 +884,15 @@ void handleSetLEDConfig() {
   if (!parseClockTimeArg("quietStart", quietStartMinutes)) return;
   if (!parseClockTimeArg("quietEnd", quietEndMinutes)) return;
 
-  bool quietHoursEnabled = server.hasArg("led-quiet-enabled");
-  if (quietHoursEnabled && quietStartMinutes == quietEndMinutes) {
+  Config candidate = config;
+  if (!readFormToggle("led-enabled", candidate.led.enabled) ||
+      !readFormToggle("led-quiet-enabled", candidate.led.quietHoursEnabled)) return;
+  if (candidate.led.quietHoursEnabled && quietStartMinutes == quietEndMinutes) {
     sendAllowedValueError("quietEnd");
     return;
   }
 
-  Config candidate = config;
-  candidate.led.enabled = server.hasArg("led-enabled");
   candidate.led.brightness = brightness;
-  candidate.led.quietHoursEnabled = quietHoursEnabled;
   candidate.led.quietStartMinutes = quietStartMinutes;
   candidate.led.quietEndMinutes = quietEndMinutes;
 
@@ -937,9 +939,9 @@ void handleSetNetworkConfig() {
   if (!parseBoundedIntArg("dataPolicy", DATA_POLICY_ALWAYS_OFF, DATA_POLICY_ALWAYS_ON, dataPolicy)) return;
 
   Config candidate = config;
-  candidate.network.roamingAlertEnabled = server.hasArg("roaming-alert-enabled");
-  candidate.network.autoDisableDataRoaming = server.hasArg("auto-disable-data-roaming");
-  candidate.network.allowSmsDataRoaming = server.hasArg("allow-sms-data-roaming");
+  if (!readFormToggle("roaming-alert-enabled", candidate.network.roamingAlertEnabled) ||
+      !readFormToggle("auto-disable-data-roaming", candidate.network.autoDisableDataRoaming) ||
+      !readFormToggle("allow-sms-data-roaming", candidate.network.allowSmsDataRoaming)) return;
   candidate.network.signalCheckInterval = signalCheckInterval;
   candidate.network.operatorMode = operatorMode;
   candidate.network.radioMode = radioMode;
@@ -956,8 +958,8 @@ void handleSetNetworkConfig() {
 void handleSetSMSFilterConfig() {
   touchActivity();
   Config candidate = config;
-  candidate.smsFilter.whitelistEnabled = server.hasArg("whitelist-enabled");
-  candidate.smsFilter.keywordFilterEnabled = server.hasArg("keyword-filter-enabled");
+  if (!readFormToggle("whitelist-enabled", candidate.smsFilter.whitelistEnabled) ||
+      !readFormToggle("keyword-filter-enabled", candidate.smsFilter.keywordFilterEnabled)) return;
   if (server.hasArg("whitelist")) candidate.smsFilter.whitelist = server.arg("whitelist");
   if (server.hasArg("blockedKeywords")) candidate.smsFilter.blockedKeywords = server.arg("blockedKeywords");
 
@@ -994,7 +996,8 @@ void handleSetSystemConfig() {
     sendAllowedValueError("web-auth-password");
     return;
   }
-  bool webAuthEnabled = server.hasArg("web-auth-enabled");
+  bool webAuthEnabled;
+  if (!readFormToggle("web-auth-enabled", webAuthEnabled)) return;
   if (webAuthEnabled && webAuthUsername.isEmpty()) {
     server.send(400, "application/json", jsonError("web_err_webauth_username"));
     return;
@@ -1012,12 +1015,12 @@ void handleSetSystemConfig() {
     candidate.webAuth.password = webAuthPassword;
   }
 
-  candidate.reporting.dailyReportEnabled = server.hasArg("daily-report-enabled");
-  candidate.reporting.weeklyReportEnabled = server.hasArg("weekly-report-enabled");
+  if (!readFormToggle("daily-report-enabled", candidate.reporting.dailyReportEnabled) ||
+      !readFormToggle("weekly-report-enabled", candidate.reporting.weeklyReportEnabled) ||
+      !readFormToggle("at-command-echo", candidate.debug.atCommandEcho) ||
+      !readFormToggle("sleep-enabled", candidate.sleep.enabled)) return;
   candidate.reporting.reportHour = reportHour;
   candidate.time.timezoneOffsetMinutes = timezoneOffsetMinutes;
-  candidate.debug.atCommandEcho = server.hasArg("at-command-echo");
-  candidate.sleep.enabled = server.hasArg("sleep-enabled");
   candidate.sleep.timeout = sleepTimeout;
   candidate.sleep.mode = sleepMode;
   candidate.watchdog.timeout = watchdogTimeout;
@@ -1077,7 +1080,9 @@ void handleGetSMS() {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "application/json", "");
 
-  String header = "{\"stats\":{\"received\":";
+  String header = "{\"stats\":{\"ready\":";
+  header += statisticsManager.isReady() ? "true" : "false";
+  header += ",\"received\":";
   header += String(stats.totalSMSReceived);
   header += ",\"forwarded\":";
   header += String(stats.totalSMSForwarded);
@@ -1239,24 +1244,15 @@ void handleGetForwardStatus() {
   DynamicJsonDocument doc(1024);
   JsonArray platforms = doc.createNestedArray("platforms");
 
-  if (config.bark.enabled) {
+  for (const auto& channel : notificationChannels) {
+    if (!channel.enabled(config)) continue;
     JsonObject item = platforms.createNestedObject();
-    item["name"] = "Bark";
-    item["enabled"] = true;
-  }
-  
-  if (config.serverChan.enabled) {
-    JsonObject item = platforms.createNestedObject();
-    item["name"] = i18nGet("web_channel_serverchan");
-    item["enabled"] = true;
-  }
-  
-  if (config.telegram.enabled) {
-    JsonObject item = platforms.createNestedObject();
-    item["name"] = "Telegram";
+    item["id"] = channel.id;
+    item["name"] = i18nGet(channel.nameKey);
     item["enabled"] = true;
   }
 
+  doc["statisticsReady"] = statisticsManager.isReady();
   doc["totalSuccess"] = stats.totalPushSuccess;
   doc["totalFailed"] = stats.totalPushFailed;
   sendJsonDocument(200, doc);
@@ -1275,8 +1271,7 @@ void handleGetSystemStatus() {
   doc["networkConnected"] = sysStatus.networkConnected;
   doc["csRegistered"] = sysStatus.csRegistered;
   doc["epsRegistered"] = sysStatus.epsRegistered;
-  doc["dataAttached"] = sysStatus.dataAttached;
-  doc["dataPolicy"] = config.network.dataPolicy;
+  addCellularDataStatus(doc, sysStatus);
   doc["operatorName"] = operatorName;
   doc["networkType"] = networkType;
   doc["isRoaming"] = sysStatus.isRoaming;

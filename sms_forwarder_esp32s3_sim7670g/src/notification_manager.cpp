@@ -1,4 +1,5 @@
 #include "notification_manager.h"
+#include "notification_channels.h"
 #include <ArduinoJson.h>
 #include <deque>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "time_manager.h"
 
 NotificationManager notificationManager;
+
 
 namespace {
 struct NotificationJob {
@@ -142,14 +144,7 @@ static bool isNotificationJobCanceled(int smsId) {
 static NotificationResult executeNotificationJob(const NotificationJob& job) {
   NotificationResult result;
   result.job = job;
-  const NotificationSettings& config = *job.settings;
-
-  auto stopIfCanceled = [&]() {
-    result.canceled = isNotificationJobCanceled(job.smsId);
-    return result.canceled;
-  };
-
-  if (stopIfCanceled()) return result;
+  const NotificationSettings& settings = *job.settings;
 
   watchdogManager.feedWatchdog();
 
@@ -159,53 +154,19 @@ static NotificationResult executeNotificationJob(const NotificationJob& job) {
     LOGI("SMS", "sms_forward_prepare", job.sender.c_str());
   }
 
-  const String& title = job.title;
-
-  if (config.bark.enabled) {
-    result.totalCount++;
-    result.enabledMask |= 1U << 0;
+  for (const auto& channel : notificationChannels) {
+    if (isNotificationJobCanceled(job.smsId)) {
+      result.canceled = true;
+      return result;
+    }
+    if (!channel.enabled(settings)) continue;
+    ++result.totalCount;
+    result.enabledMask |= channel.mask;
     watchdogManager.feedWatchdog();
-    if (NotificationManager::sendToBark(title, job.content, config)) { result.successCount++; result.successMask |= 1U << 0; }
-  }
-  if (stopIfCanceled()) return result;
-
-  if (config.serverChan.enabled) {
-    result.totalCount++;
-    result.enabledMask |= 1U << 1;
-    watchdogManager.feedWatchdog();
-    if (NotificationManager::sendToServerChan(title, job.content, config)) { result.successCount++; result.successMask |= 1U << 1; }
-  }
-  if (stopIfCanceled()) return result;
-
-  if (config.telegram.enabled) {
-    result.totalCount++;
-    result.enabledMask |= 1U << 2;
-    watchdogManager.feedWatchdog();
-    if (NotificationManager::sendToTelegram(title, job.content, config)) { result.successCount++; result.successMask |= 1U << 2; }
-  }
-  if (stopIfCanceled()) return result;
-
-  if (config.dingtalk.enabled) {
-    result.totalCount++;
-    result.enabledMask |= 1U << 3;
-    watchdogManager.feedWatchdog();
-    if (NotificationManager::sendToDingTalk(title, job.content, config)) { result.successCount++; result.successMask |= 1U << 3; }
-  }
-  if (stopIfCanceled()) return result;
-
-  if (config.feishu.enabled) {
-    result.totalCount++;
-    result.enabledMask |= 1U << 4;
-    watchdogManager.feedWatchdog();
-    if (NotificationManager::sendToFeishu(title, job.content, config)) { result.successCount++; result.successMask |= 1U << 4; }
-  }
-  if (stopIfCanceled()) return result;
-
-  if (config.custom.enabled) {
-    result.totalCount++;
-    result.enabledMask |= 1U << 5;
-    watchdogManager.feedWatchdog();
-    if (NotificationManager::sendToCustom(title, job.content, config)) { result.successCount++; result.successMask |= 1U << 5; }
+    if (channel.send(job.title, job.content, settings)) {
+      ++result.successCount;
+      result.successMask |= channel.mask;
+    }
   }
 
   watchdogManager.feedWatchdog();
@@ -285,7 +246,7 @@ static bool finalizeNotificationResult(const NotificationResult& result) {
           !statisticsManager.markDailyReportSent(result.job.reportDate)) return false;
       if (result.job.kind == NotificationKind::WeeklyReport &&
           !statisticsManager.markWeeklyReportSent(result.job.reportDate)) return false;
-        if (result.job.kind == NotificationKind::RoamingAlert) networkManager.noteRoamingAlertDelivered();
+      if (result.job.kind == NotificationKind::RoamingAlert) networkManager.noteRoamingAlertDelivered();
     }
   }
   if (result.job.smsId > 0 && smsStorage.getSMSById(result.job.smsId).id == 0) return true;
@@ -460,7 +421,7 @@ void NotificationManager::processQueue() {
 }
 
 bool NotificationManager::sendToBark(const String& title, const String& content, const NotificationSettings& config) {
-  if (!config.bark.enabled || config.bark.key.isEmpty()) return false;
+  if (!config.bark.enabled || config.bark.key.isEmpty() || config.bark.url.isEmpty()) return false;
   
   String url = config.bark.url + "/" + config.bark.key + "/" + urlEncode(title) + "/" + urlEncode(content);
   String redactedUrl = redactUrlForLog(url);
@@ -478,7 +439,7 @@ bool NotificationManager::sendToBark(const String& title, const String& content,
 }
 
 bool NotificationManager::sendToServerChan(const String& title, const String& content, const NotificationSettings& config) {
-  if (!config.serverChan.enabled || config.serverChan.key.isEmpty()) return false;
+  if (!config.serverChan.enabled || config.serverChan.key.isEmpty() || config.serverChan.url.isEmpty()) return false;
   
   String url = config.serverChan.url + "/" + config.serverChan.key + ".send";
   String payload = "title=" + urlEncode(title) + "&desp=" + urlEncode(content);

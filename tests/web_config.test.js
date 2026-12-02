@@ -17,6 +17,7 @@ async function main() {
     if (id.endsWith('-action')) return elements.get(id) || null;
     if (!elements.has(id)) elements.set(id, {
       checked: false, value: '', name: id === 'bark-key' ? 'barkKey' : id,
+      querySelectorAll: () => ['bark', 'serverchan', 'telegram', 'dingtalk', 'feishu', 'custom'].map(channel => getElementById(channel + '-enabled')),
       removeAttribute() {}, focus() {}, after(element) { elements.set(element.id, element); },
     });
     return elements.get(id);

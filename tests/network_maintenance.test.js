@@ -4,6 +4,7 @@ const { extractFunction, runCpp } = require('./host_cpp');
 const root = path.join(__dirname, '../sms_forwarder_esp32s3_sim7670g/src');
 const source = fs.readFileSync(path.join(root, 'network_manager.cpp'), 'utf8');
 const header = fs.readFileSync(path.join(root, 'network_manager.h'), 'utf8');
+const web = fs.readFileSync(path.join(root, 'web_server.cpp'), 'utf8');
 const types = header.slice(header.indexOf('struct NetworkInfo'), header.indexOf('extern SMSNetworkManager'))
   .replace('private:', 'public:');
 const globals = source.slice(source.indexOf('bool SMSNetworkManager::last_roaming_status'),
@@ -12,13 +13,11 @@ const signatures = [
   'static void deferNetworkMaintenance()',
   'static bool deferIfModemBusy(',
   'static bool responseHasOk(',
-  'static bool responseHasCgattState(',
-  'static bool responseHasCgactState(',
   'static bool isCidActiveCounterError(',
   'static bool queryDataStateSnapshot(',
   'static bool hasOperatorInfo(',
-  'static int normalizeDataPolicy(',
-  'static bool shouldEnableDataForPolicy(',
+  'ObservedDataState SMSNetworkManager::cid1State()',
+  'bool SMSNetworkManager::activationAllowed(',
   'void SMSNetworkManager::initNetwork()',
   'NetworkInfo SMSNetworkManager::getNetworkInfo()',
   'bool SMSNetworkManager::detectRoaming()',
@@ -27,6 +26,7 @@ const signatures = [
 ];
 runCpp(`
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <cassert>
 #include <deque>
 #include <iostream>
@@ -58,6 +58,7 @@ struct SystemStatus {
   String operatorName = "carrier", homeOperatorName = "carrier", networkType = "4G";
   int signalStrength = -70;
   bool csRegistered = true, epsRegistered = true, isRoaming = false, networkConnected = true;
+  bool dataAttached = true, dataAttachmentKnown = true;
 };
 struct {
   SystemStatus status;
@@ -79,6 +80,8 @@ ${types}
 ${globals}
 bool SMSNetworkManager::sendRoamingAlert(const NetworkInfo&) { return true; }
 ${signatures.map(signature => extractFunction(source, signature)).join('\n')}
+SMSNetworkManager networkManager;
+${extractFunction(web, 'static void addCellularDataStatus(')}
 void reset() {
   SMSNetworkManager::initNetwork();
   busy = false;
@@ -87,6 +90,8 @@ void reset() {
   simState = SIM_STATE_READY;
   tick = 60000;
   config.network.dataPolicy = DATA_POLICY_ALWAYS_OFF;
+  config.network.autoDisableDataRoaming = true;
+  config.network.allowSmsDataRoaming = false;
   systemStatus.status = {};
   systemStatus.updates = 0;
   commands.clear();
@@ -96,6 +101,7 @@ void reset() {
   debug.clear();
 }
 int main() {
+  using State = ObservedDataState;
   reset();
   busy = true;
   SMSNetworkManager::checkNetworkStatus();
@@ -112,7 +118,7 @@ int main() {
   tick++;
   SMSNetworkManager::checkNetworkStatus();
   assert(commands == std::vector<String>{"AT+CGACT=0,1"});
-  assert(SMSNetworkManager::data_state_known && !SMSNetworkManager::data_connection_enabled);
+  assert(SMSNetworkManager::dataConnectionState == State::Off);
   assert(!networkMaintenanceDeferred && errors.empty());
   tick += 29999;
   SMSNetworkManager::checkNetworkStatus();
@@ -141,26 +147,25 @@ int main() {
   assert(commands.size() == 1 && !networkMaintenanceDeferred);
 
   reset();
-  SMSNetworkManager::data_state_known = true;
-  SMSNetworkManager::data_connection_enabled = true;
+  SMSNetworkManager::dataConnectionState = State::On;
   busy = true;
   assert(!SMSNetworkManager::setDataConnection(false));
-  assert(commands.empty() && SMSNetworkManager::data_state_known && SMSNetworkManager::data_connection_enabled);
+  assert(commands.empty() && SMSNetworkManager::dataConnectionState == State::On);
   busy = false;
   responses = {"BUSY: modem busy"};
   assert(!SMSNetworkManager::setDataConnection(false));
-  assert(commands.size() == 1 && errors.empty() && SMSNetworkManager::data_state_known);
+  assert(commands.size() == 1 && errors.empty() && SMSNetworkManager::dataConnectionState != State::Unknown);
   tick += 1000;
   responses = {"OK"};
   SMSNetworkManager::checkNetworkStatus();
-  assert(!SMSNetworkManager::data_connection_enabled && !networkMaintenanceDeferred);
+  assert(SMSNetworkManager::dataConnectionState == State::Off && !networkMaintenanceDeferred);
 
   reset();
   config.network.dataPolicy = DATA_POLICY_ALWAYS_ON;
   responses = {"OK", "BUSY: AT in progress"};
   assert(!SMSNetworkManager::setDataConnection(true));
   assert((commands == std::vector<String>{"AT+CGATT=1", "AT+CGACT=1,1"}));
-  assert(errors.empty() && !SMSNetworkManager::data_state_known && networkMaintenanceDeferred);
+  assert(errors.empty() && SMSNetworkManager::dataConnectionState == State::Unknown && networkMaintenanceDeferred);
   config.network.dataPolicy = DATA_POLICY_ALWAYS_OFF;
   responses = {"OK"};
   tick += 1000;
@@ -168,6 +173,7 @@ int main() {
   assert(commands.back() == "AT+CGACT=0,1" && commands.size() == 3);
 
   reset();
+  config.network.dataPolicy = DATA_POLICY_ALWAYS_ON;
   responses = {"BUSY: modem busy"};
   assert(!SMSNetworkManager::setDataConnection(true));
   assert(commands == std::vector<String>{"AT+CGATT=1"});
@@ -184,16 +190,15 @@ int main() {
 
   reset();
   config.network.dataPolicy = DATA_POLICY_ALWAYS_ON;
-  SMSNetworkManager::data_state_known = true;
-  SMSNetworkManager::data_connection_enabled = true;
+  SMSNetworkManager::dataConnectionState = State::On;
   responses = {"BUSY: modem busy"};
   SMSNetworkManager::checkNetworkStatus();
   assert(commands == std::vector<String>{"AT+CGATT?"});
-  assert(errors.empty() && SMSNetworkManager::data_state_known && lastDataCheckMs == 0);
+  assert(errors.empty() && SMSNetworkManager::dataConnectionState != State::Unknown && lastDataCheckMs == 0);
   responses = {"+CGATT: 1\\r\\nOK", "BUSY: modem busy"};
   tick += 1000;
   SMSNetworkManager::checkNetworkStatus();
-  assert(commands.size() == 3 && networkMaintenanceDeferred && SMSNetworkManager::data_state_known);
+  assert(commands.size() == 3 && networkMaintenanceDeferred && SMSNetworkManager::dataConnectionState != State::Unknown);
   responses = {"+CGATT: 1\\r\\nOK", "+CGACT: 1,1\\r\\nOK"};
   tick += 1000;
   SMSNetworkManager::checkNetworkStatus();
@@ -224,8 +229,7 @@ int main() {
 
   reset();
   systemStatus.status.isRoaming = true;
-  SMSNetworkManager::data_state_known = true;
-  SMSNetworkManager::data_connection_enabled = true;
+  SMSNetworkManager::dataConnectionState = State::On;
   busy = true;
   SMSNetworkManager::detectRoaming();
   assert(commands.empty() && networkMaintenanceDeferred && errors.empty());
@@ -238,12 +242,41 @@ int main() {
   reset();
   responses = {"+CME ERROR: Last PDN disconnection not allowed", "+CGATT: 1\\r\\nOK", "+CGACT: 1,0\\r\\nOK"};
   assert(SMSNetworkManager::setDataConnection(false));
-  assert(SMSNetworkManager::data_state_known && errors.empty());
+  assert(SMSNetworkManager::dataConnectionState != State::Unknown && errors.empty());
   reset();
+  config.network.dataPolicy = DATA_POLICY_ALWAYS_ON;
   responses = {"OK", "ERROR", "+CGATT: 1\\r\\nOK", "+CGACT: 1,1\\r\\nERROR"};
   assert(!SMSNetworkManager::setDataConnection(true));
   assert(errors == std::vector<String>{"data_switch_fail"});
-  assert(!SMSNetworkManager::data_state_known && !networkMaintenanceDeferred);
+  assert(SMSNetworkManager::dataConnectionState == State::Unknown && !networkMaintenanceDeferred);
+
+  // Only cached state goes into the Web response. Attachment, effective
+  // roaming permission and CID 1 are independent; querying the API sends no AT.
+  reset();
+  DynamicJsonDocument status(512);
+  config.network.dataPolicy = DATA_POLICY_ROAMING_ONLY;
+  systemStatus.status.isRoaming = true;
+  addCellularDataStatus(status, systemStatus.status);
+  assert(!status["dataActivationAllowed"].as<bool>() && status["dataContextActive"].isNull());
+  config.network.allowSmsDataRoaming = true;
+  addCellularDataStatus(status, systemStatus.status);
+  assert(status["dataPolicy"] == 1 && status["dataActivationAllowed"] == true && commands.empty());
+  responses = {"OK", "OK"};
+  SMSNetworkManager::checkNetworkStatus();
+  assert((commands == std::vector<String>{"AT+CGATT=1", "AT+CGACT=1,1"}));
+  addCellularDataStatus(status, systemStatus.status);
+  assert(status["dataContextActive"] == true && responses.empty());
+  config.network.allowSmsDataRoaming = false;
+  addCellularDataStatus(status, systemStatus.status);
+  assert(status["dataActivationAllowed"] == false && status["dataContextActive"] == true);
+  responses = {"OK"}; assert(SMSNetworkManager::setDataConnection(false));
+  addCellularDataStatus(status, systemStatus.status);
+  assert(status["dataAttached"] == true && status["dataContextActive"] == false);
+  reset();
+  responses = {"ERROR", "+CGATT: 0\\r\\nOK", "ERROR"};
+  assert(SMSNetworkManager::setDataConnection(false)); // detached, but no CID observation
+  addCellularDataStatus(status, systemStatus.status);
+  assert(status["dataContextActive"].isNull());
 
   reset();
   tick = UINT32_MAX - 500;
@@ -259,4 +292,4 @@ int main() {
   assert(commands.size() == 1 && !networkMaintenanceDeferred);
   std::cout << "Network maintenance BUSY deferral and state preservation tests passed.\\n";
 }
-`);
+`, ['-DARDUINOJSON_HEADER="' + process.env.ARDUINOJSON_HEADER + '"']);

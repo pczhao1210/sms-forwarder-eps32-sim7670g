@@ -3,7 +3,7 @@ const path = require('node:path');
 const { extractFunction, runCpp } = require('./host_cpp');
 const root = path.join(__dirname, '../sms_forwarder_esp32s3_sim7670g/src');
 const source = fs.readFileSync(path.join(root, 'notification_manager.cpp'), 'utf8');
-const statsSource = fs.readFileSync(path.join(root, 'statistics_manager.cpp'), 'utf8');
+const sketch = fs.readFileSync(path.join(root, '../sms_forwarder_esp32s3_sim7670g.ino'), 'utf8');
 const structures = source.slice(source.indexOf('struct NotificationJob'), source.indexOf('std::deque<NotificationJob>'));
 runCpp(`
 #include "${path.join(root, 'config_manager.h')}"
@@ -11,6 +11,7 @@ runCpp(`
 #include "${path.join(root, 'millis_utils.h')}"
 #include <cassert>
 #include <memory>
+#include <ctime>
 #include <iostream>
 #define LOGW(...) (void)0
 ${structures}
@@ -36,6 +37,10 @@ struct {
  int failures = 0;
  int forwarded = 0;
  int32_t daily = 0;
+ bool baselineKnown = false;
+ bool isReady() { return baselineKnown; }
+ bool wasDailyReportSent(int32_t date) { return date <= daily; }
+ bool wasWeeklyReportSent(int32_t) { return false; }
  bool markDailyReportSent(int32_t date) { if (durable) daily = date; return durable; }
  bool markWeeklyReportSent(int32_t) { return durable; }
  void incrementSMSForwarded() { forwarded++; }
@@ -50,8 +55,23 @@ struct {
 const int LOG_WARN = 2;
 struct { void addLog(int, const char*, const char*) {} } logManager;
 struct { void noteRoamingAlertDelivered() {} } networkManager;
+Config config{};
+struct tm now = {};
+bool getConfiguredLocalTime(struct tm& local) { local = now; return true; }
+int dailyJobs = 0, weeklyJobs = 0;
+bool sendDailyReport(int32_t date) { ++dailyJobs; return date > 0; }
+bool sendWeeklyReport(int32_t date) { ++weeklyJobs; return date > 0; }
+${extractFunction(sketch, 'static int32_t getReportDateKey(')}
+${extractFunction(sketch, 'static void scheduleReports()')}
 ${extractFunction(source, 'static bool finalizeNotificationResult(const NotificationResult& result) {')}
 int main() {
+ config.reporting = {true, true, 9}; now.tm_year = 126; now.tm_mon = 10; now.tm_mday = 30; now.tm_wday = 1; now.tm_hour = 10;
+ scheduleReports(); assert(dailyJobs == 0 && weeklyJobs == 0); // unknown markers, even on Monday past the report hour
+ statisticsManager.baselineKnown = true; statisticsManager.daily = 20261130;
+ scheduleReports(); assert(dailyJobs == 0 && weeklyJobs == 1); // recovered daily marker suppresses the duplicate
+ now.tm_wday = 2; now.tm_mon = 11; now.tm_mday = 1;
+ scheduleReports(); assert(dailyJobs == 1 && weeklyJobs == 1);
+ statisticsManager.daily = 0;
  NotificationResult sms;
  sms.job.smsId = 42;
  sms.success = true;
@@ -86,27 +106,5 @@ int main() {
  assert(latestNotificationTest.complete && latestNotificationTest.id == 7);
  assert(latestNotificationTest.enabledMask == 63 && latestNotificationTest.successMask == 8);
  std::cout << "Notification completion and report tests passed.\\n";
-}
-`);
-
-runCpp(`
-#include "${path.join(root, 'statistics_manager.h')}"
-#include <cassert>
-Statistics StatisticsManager::stats{};
-bool statisticsDirty = false;
-bool durable = false;
-bool StatisticsManager::saveStatistics() { return durable; }
-${['wasDailyReportSent', 'wasWeeklyReportSent', 'markDailyReportSent', 'markWeeklyReportSent']
-    .map(name => extractFunction(statsSource, 'bool StatisticsManager::' + name + '(')).join('\n')}
-int main() {
-  for (bool weekly : {false, true}) {
-    auto sent = weekly ? StatisticsManager::wasWeeklyReportSent : StatisticsManager::wasDailyReportSent;
-    auto mark = weekly ? StatisticsManager::markWeeklyReportSent : StatisticsManager::markDailyReportSent;
-    durable = false;
-    assert(!mark(20261123) && !sent(20261123));
-    durable = true;
-    assert(mark(20261123));
-    assert(sent(20261123) && sent(20261116) && !sent(20261130));
-  }
 }
 `);

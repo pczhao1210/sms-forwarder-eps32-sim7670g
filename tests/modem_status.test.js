@@ -48,6 +48,7 @@ ${extractFunction(source, 'void SystemStatusManager::queryDataStatus()')}
 ${extractFunction(source, 'void SystemStatusManager::queryOperatorInfo()')}
 int main() {
   SystemStatusManager::initStatus();
+  assert(!SystemStatusManager::getStatus().dataAttachmentKnown);
   responses = {
     {"AT+CSQ", "\\r\\n+CSQ: 20,99\\r\\nOK\\r\\n"},
     {"AT+CIMI", "\\r\\n234101234567890\\r\\nOK\\r\\n"},
@@ -61,7 +62,7 @@ int main() {
   auto status = SystemStatusManager::getStatus();
   assert(commands.size() == 6 && status.simReady);
   assert(status.signalStrength == -73 && status.networkConnected && status.epsRegistered && !status.csRegistered);
-  assert(status.isRoaming && status.dataAttached && status.homeOperatorCode == "23410");
+  assert(status.isRoaming && status.dataAttachmentKnown && status.dataAttached && status.homeOperatorCode == "23410");
   assert(status.operatorCode == "23410" && status.networkType == "4G");
   responses["AT+CEREG?"] = "+CEREG: 2,0\\r\\nOK\\r\\n";
   responses["AT+CREG?"] = "+CREG: 2,5\\r\\nOK\\r\\n";
@@ -97,7 +98,7 @@ int main() {
   simState = SIM_STATE_IDLE;
   SystemStatusManager::refreshAllStatus();
   status = SystemStatusManager::getStatus();
-  assert(!status.networkConnected && !status.simReady && status.signalStrength == -999);
+  assert(!status.networkConnected && !status.simReady && !status.dataAttachmentKnown && status.signalStrength == -999);
   std::cout << "Modem status shared transaction and complete-response tests passed.\\n";
 }
 `);

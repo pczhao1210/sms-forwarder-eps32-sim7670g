@@ -8,7 +8,7 @@ const functions = [
   'validatePduLength', 'extractRawContent', 'processCMGLResponse', 'processSingleCMGLEntry',
   'parsePDU', 'isHexPayload', 'normalizeSender', 'getAlphaAddressSeptetCount',
   'decode7Bit', 'decode7BitWithOffset', 'decode8Bit', 'decodeWindows1252Byte', 'decodeUCS2BE',
-  'decodePduContent', 'appendUtf8CodePoint', 'handleLongSMSFragment', 'admitMultipartGroup', 'finishMultipartScan',
+  'decodePduContent', 'appendUtf8CodePoint', 'handleLongSMSFragment', 'admitMultipartGroup', 'finishMultipartScan', 'cleanupLongSMSBuffers',
 ];
 const definitions = functions.map(name => {
   const signature = source.match(new RegExp(`^\\w[^\\n]*?\\b${name}\\([^;\\n]*\\) \\{`, 'm'))[0];
@@ -38,7 +38,9 @@ constexpr SmsBank sm = SmsBank::SM, me = SmsBank::ME;
 int scans = 0;
 std::vector<SmsSlot> deleted;
 std::vector<String> delivered;
-unsigned long millis() { return 1; }
+unsigned long nowMs = 1;
+unsigned long millis() { return nowMs; }
+${source.match(/^static const unsigned long LONG_SMS_FRAGMENT_TIMEOUT_MS .*;$/m)[0]}
 void requestSMSFullScan() { scans++; }
 void queueSMSDelete(SmsSlot slot) { deleted.push_back(slot); }
 bool processSingleSMS(const String& sender, const String& content, SmsSlot slot) {
@@ -121,6 +123,10 @@ int main() {
   forgetMultipartSlot({sm, 4}); // no deletion of a reused SM slot when ME still owns a copy
   handleCMTPDU(second);
   assert(delivered.back() == "AB" && (deleted == std::vector<SmsSlot>{{me, 4}}));
+  handleStoredPdu(first, {me, 0});
+  nowMs += LONG_SMS_FRAGMENT_TIMEOUT_MS - 1; cleanupLongSMSBuffers(); assert(!longSMSBuffer.empty());
+  const int before = scans; ++nowMs; cleanupLongSMSBuffers();
+  assert(longSMSBuffer.empty() && scans == before + 1 && deleted.size() == 1);
   std::cout << "Indexed and direct PDU receive tests passed (production C++).\\n";
 }
 `);

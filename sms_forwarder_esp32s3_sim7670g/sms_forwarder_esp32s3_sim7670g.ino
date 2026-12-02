@@ -41,6 +41,17 @@ static int32_t getReportDateKey(const struct tm& timeinfo) {
          timeinfo.tm_mday;
 }
 
+static void scheduleReports() {
+  if (!statisticsManager.isReady() || !(config.reporting.dailyReportEnabled || config.reporting.weeklyReportEnabled)) return;
+  struct tm local = {};
+  if (!getConfiguredLocalTime(local) || local.tm_hour < config.reporting.reportHour) return;
+  const int32_t date = getReportDateKey(local);
+  if (config.reporting.dailyReportEnabled && !statisticsManager.wasDailyReportSent(date)) sendDailyReport(date);
+  if (config.reporting.weeklyReportEnabled && local.tm_wday == 1 && !statisticsManager.wasWeeklyReportSent(date)) {
+    sendWeeklyReport(date);
+  }
+}
+
 static bool startupReady = false;
 
 void setup() {
@@ -95,7 +106,7 @@ void setup() {
   
   Serial.print("[INIT] 统计管理器: ");
   statisticsManager.loadStatistics();
-  Serial.println("✓ 完成");
+  Serial.println(statisticsManager.isReady() ? "✓ 完成" : "统计文件待恢复；短信服务继续运行");
 
   Serial.print("[INIT] 看门狗: ");
   watchdogManager.initWatchdog();
@@ -174,18 +185,7 @@ void loop() {
     if (!modemAsyncJobRunning) cleanupLongSMSBuffers();
     memoryManager.optimizeMemory();
     
-    struct tm timeinfo = {};
-    if ((config.reporting.dailyReportEnabled || config.reporting.weeklyReportEnabled) &&
-        getConfiguredLocalTime(timeinfo) && timeinfo.tm_hour >= config.reporting.reportHour) {
-      const int32_t reportDate = getReportDateKey(timeinfo);
-      if (config.reporting.dailyReportEnabled && !statisticsManager.wasDailyReportSent(reportDate)) {
-        sendDailyReport(reportDate);
-      }
-      if (config.reporting.weeklyReportEnabled && timeinfo.tm_wday == 1 &&
-          !statisticsManager.wasWeeklyReportSent(reportDate)) {
-        sendWeeklyReport(reportDate);
-      }
-    }
+    scheduleReports();
     
     lastCheck = now;
   }
