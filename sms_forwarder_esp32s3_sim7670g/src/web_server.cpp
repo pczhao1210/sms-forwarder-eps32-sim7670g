@@ -8,6 +8,7 @@
 #include "battery_manager.h"
 #include "log_manager.h"
 #include "sim7670g_manager.h"
+#include "sd_card_check.h"
 #include "web_pages_full.h"
 #include "statistics_manager.h"
 #include "notification_manager.h"
@@ -22,6 +23,7 @@
 #include "time_manager.h"
 #include <stdlib.h>
 #include <errno.h>
+#include <utility>
 
 WebServer server(80);
 
@@ -117,9 +119,11 @@ static String jsonMessage(const char* key) {
   return response;
 }
 
-static bool saveConfigOrSendError() {
-  if (saveConfig()) return true;
-  loadConfig();
+static bool saveConfigOrSendError(Config& candidate) {
+  if (saveConfig(candidate)) {
+    config = std::move(candidate);
+    return true;
+  }
   server.send(500, "application/json", "{\"success\":false,\"error\":\"config_save_failed\"}");
   return false;
 }
@@ -302,6 +306,8 @@ void initWebServer() {
   server.on("/api/statistics", HTTP_DELETE, AUTH_WRAP(handleResetStatistics));
   server.on("/api/debug/restart", HTTP_POST, AUTH_WRAP(handleDebugRestart));
   server.on("/api/debug/system", HTTP_GET, AUTH_WRAP(handleDebugSystem));
+  server.on("/api/debug/sd", HTTP_POST, AUTH_WRAP(handleStartSdCheck));
+  server.on("/api/debug/sd", HTTP_GET, AUTH_WRAP(handleGetSdCheck));
   server.on("/api/debug/at", HTTP_POST, AUTH_WRAP(handleDebugAT));
   server.on("/api/debug/at/status", HTTP_GET, AUTH_WRAP(handleDebugATStatus));
   server.on("/api/debug/wifi", HTTP_POST, AUTH_WRAP(handleDebugWiFi));
@@ -327,6 +333,7 @@ void initWebServer() {
   server.on("/api/sms", HTTP_DELETE, AUTH_WRAP(handleClearSMS));
   server.on("/api/sms/delete", HTTP_POST, AUTH_WRAP(handleDeleteSMS));
   server.on("/api/sms/forward", HTTP_POST, AUTH_WRAP(handleForwardSMS));
+  server.on("/api/sms/forward/status", HTTP_GET, AUTH_WRAP(handleSMSForwardStatus));
   server.on("/api/sms/send", HTTP_POST, AUTH_WRAP(handleSendSMS));
   server.on("/api/sms/send/status", HTTP_GET, AUTH_WRAP(handleSendSMSStatus));
   server.on("/api/sms/check", HTTP_POST, AUTH_WRAP(handleCheckSMS));
@@ -356,7 +363,8 @@ void handleGetStatus() {
   doc["homeOperatorCode"] = sysStatus.homeOperatorCode;
   doc["networkType"] = networkType;
   doc["isRoaming"] = sysStatus.isRoaming;
-  doc["smsAvailable"] = sysStatus.networkConnected;
+  doc["smsReceptionConfirmed"] = smsReceptionConfirmed();
+  doc["smsAvailable"] = sysStatus.networkConnected && smsReceptionConfirmed();
   doc["csRegistered"] = sysStatus.csRegistered;
   doc["epsRegistered"] = sysStatus.epsRegistered;
   doc["dataAttached"] = sysStatus.dataAttached;
@@ -402,17 +410,18 @@ void handleSetConfig() {
   }
   
   if (!ssid.isEmpty()) {
-    config.wifi.ssid = ssid;
-    config.wifi.password = password;
-    config.wifi.useCustomDns = (server.arg("useCustomDns") == "true");
-    config.wifi.forceStaticDns = (server.arg("forceStaticDns") == "true");
-    config.wifi.staticIp = server.arg("staticIp");
-    config.wifi.staticGateway = server.arg("staticGateway");
-    config.wifi.staticSubnet = server.arg("staticSubnet");
-    config.wifi.dns1 = server.arg("dns1");
-    config.wifi.dns2 = server.arg("dns2");
+    Config candidate = config;
+    candidate.wifi.ssid = ssid;
+    candidate.wifi.password = password;
+    candidate.wifi.useCustomDns = (server.arg("useCustomDns") == "true");
+    candidate.wifi.forceStaticDns = (server.arg("forceStaticDns") == "true");
+    candidate.wifi.staticIp = server.arg("staticIp");
+    candidate.wifi.staticGateway = server.arg("staticGateway");
+    candidate.wifi.staticSubnet = server.arg("staticSubnet");
+    candidate.wifi.dns1 = server.arg("dns1");
+    candidate.wifi.dns2 = server.arg("dns2");
     
-    if (!saveConfigOrSendError()) return;
+    if (!saveConfigOrSendError(candidate)) return;
     
     LOGI("WEB", "web_wifi_updated", ssid.c_str());
     server.send(200, "application/json", "{\"success\":true}");
@@ -441,6 +450,49 @@ void handleGetBattery() {
 void handleDebugSystem() {
   touchActivity();
   server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+void handleStartSdCheck() {
+  touchActivity();
+  int id;
+  switch (startSdCardCheck(id)) {
+    case SdCheckStart::Busy:
+      server.send(409, "application/json", jsonError("web_sd_check_busy"));
+      return;
+    case SdCheckStart::NeedsRestart:
+      server.send(503, "application/json", jsonError("web_sd_check_restart"));
+      return;
+    case SdCheckStart::Unavailable:
+      server.send(503, "application/json", jsonError("web_sd_check_unavailable"));
+      return;
+    case SdCheckStart::Started: break;
+  }
+  StaticJsonDocument<128> doc;
+  doc["id"] = id;
+  doc["complete"] = false;
+  sendJsonDocument(202, doc);
+}
+
+void handleGetSdCheck() {
+  touchActivity();
+  int id;
+  if (!readRequiredId(id)) return;
+  SdCardCheck result;
+  if (!getSdCardCheck(id, result)) {
+    server.send(404, "application/json", jsonError("web_sd_check_not_found"));
+    return;
+  }
+  StaticJsonDocument<256> doc;
+  doc["id"] = id;
+  doc["complete"] = result.state != SdCheckState::Checking;
+  if (result.state == SdCheckState::Ok) {
+    doc["status"] = "ok";
+    doc["capacityBytes"] = result.capacityBytes;
+  } else if (result.state != SdCheckState::Checking) {
+    doc["status"] = result.state == SdCheckState::MountFailed ? "mount_failed" : "unmount_failed";
+    doc["driverError"] = result.driverError;
+  }
+  sendJsonDocument(200, doc);
 }
 
 void handleDebugTimeSync() {
@@ -572,14 +624,15 @@ void handleSetLanguage() {
   String lang = server.arg("lang");
   lang.trim();
   lang.toLowerCase();
+  Config candidate = config;
   if (lang.startsWith("zh")) {
-    config.lang = "zh";
+    candidate.lang = "zh";
   } else if (lang.startsWith("en")) {
-    config.lang = "en";
+    candidate.lang = "en";
   } else {
-    config.lang = "auto";
+    candidate.lang = "auto";
   }
-  if (!saveConfigOrSendError()) return;
+  if (!saveConfigOrSendError(candidate)) return;
   LOGI("WEB", "web_lang_updated", config.lang.c_str());
   server.send(200, "application/json", "{\"success\":true}");
 }
@@ -730,19 +783,17 @@ void handleSetNotificationConfig() {
     LOGD("WEB", "web_param", server.argName(i).c_str(), redactedValue.c_str());
   }
   
-  config = candidate;
-
-  config.bark.enabled = enabled[0] && !config.bark.key.isEmpty();
-  config.serverChan.enabled = enabled[1] && !config.serverChan.key.isEmpty();
-  config.telegram.enabled = enabled[2] && !config.telegram.token.isEmpty() && !config.telegram.chatId.isEmpty();
-  config.dingtalk.enabled = enabled[3] && !config.dingtalk.webhook.isEmpty();
-  config.feishu.enabled = enabled[4] && !config.feishu.webhook.isEmpty();
-  config.custom.enabled = enabled[5] && !config.custom.url.isEmpty();
+  candidate.bark.enabled = enabled[0] && !candidate.bark.key.isEmpty();
+  candidate.serverChan.enabled = enabled[1] && !candidate.serverChan.key.isEmpty();
+  candidate.telegram.enabled = enabled[2] && !candidate.telegram.token.isEmpty() && !candidate.telegram.chatId.isEmpty();
+  candidate.dingtalk.enabled = enabled[3] && !candidate.dingtalk.webhook.isEmpty();
+  candidate.feishu.enabled = enabled[4] && !candidate.feishu.webhook.isEmpty();
+  candidate.custom.enabled = enabled[5] && !candidate.custom.url.isEmpty();
   
-  LOGI("WEB", "web_bark_config", config.bark.enabled ? i18nGet("bool_true") : i18nGet("bool_false"), "[redacted]");
+  LOGI("WEB", "web_bark_config", candidate.bark.enabled ? i18nGet("bool_true") : i18nGet("bool_false"), "[redacted]");
   
   // Save config / 保存配置
-  if (!saveConfigOrSendError()) return;
+  if (!saveConfigOrSendError(candidate)) return;
   
   LOGI("WEB", "web_notify_updated");
   server.send(200, "application/json", "{\"success\":true}");
@@ -807,14 +858,15 @@ void handleSetBatteryConfig() {
     if (criticalThreshold < 1) criticalThreshold = 1;
   }
 
-  config.battery.lowThreshold = lowThreshold;
-  config.battery.criticalThreshold = criticalThreshold;
-  config.battery.alertEnabled = server.hasArg("battery-alert-enabled");
-  config.battery.lowBatteryAlertEnabled = server.hasArg("low-battery-alert-enabled");
-  config.battery.chargingAlertEnabled = server.hasArg("charging-alert-enabled");
-  config.battery.fullChargeAlertEnabled = server.hasArg("full-charge-alert-enabled");
+  Config candidate = config;
+  candidate.battery.lowThreshold = lowThreshold;
+  candidate.battery.criticalThreshold = criticalThreshold;
+  candidate.battery.alertEnabled = server.hasArg("battery-alert-enabled");
+  candidate.battery.lowBatteryAlertEnabled = server.hasArg("low-battery-alert-enabled");
+  candidate.battery.chargingAlertEnabled = server.hasArg("charging-alert-enabled");
+  candidate.battery.fullChargeAlertEnabled = server.hasArg("full-charge-alert-enabled");
   
-  if (!saveConfigOrSendError()) return;
+  if (!saveConfigOrSendError(candidate)) return;
   LOGI("WEB", "web_battery_updated");
   server.send(200, "application/json", "{\"success\":true}");
 }
@@ -835,13 +887,14 @@ void handleSetLEDConfig() {
     return;
   }
 
-  config.led.enabled = server.hasArg("led-enabled");
-  config.led.brightness = brightness;
-  config.led.quietHoursEnabled = quietHoursEnabled;
-  config.led.quietStartMinutes = quietStartMinutes;
-  config.led.quietEndMinutes = quietEndMinutes;
+  Config candidate = config;
+  candidate.led.enabled = server.hasArg("led-enabled");
+  candidate.led.brightness = brightness;
+  candidate.led.quietHoursEnabled = quietHoursEnabled;
+  candidate.led.quietStartMinutes = quietStartMinutes;
+  candidate.led.quietEndMinutes = quietEndMinutes;
 
-  if (!saveConfigOrSendError()) return;
+  if (!saveConfigOrSendError(candidate)) return;
   if (isLedOutputSuppressed()) {
     setRGBLED(0, 0, 0);
   } else {
@@ -883,30 +936,32 @@ void handleSetNetworkConfig() {
   }
   if (!parseBoundedIntArg("dataPolicy", DATA_POLICY_ALWAYS_OFF, DATA_POLICY_ALWAYS_ON, dataPolicy)) return;
 
-  config.network.roamingAlertEnabled = server.hasArg("roaming-alert-enabled");
-  config.network.autoDisableDataRoaming = server.hasArg("auto-disable-data-roaming");
-  config.network.allowSmsDataRoaming = server.hasArg("allow-sms-data-roaming");
-  config.network.signalCheckInterval = signalCheckInterval;
-  config.network.operatorMode = operatorMode;
-  config.network.radioMode = radioMode;
-  config.network.dataPolicy = dataPolicy;
-  if (server.hasArg("apn")) config.network.apn = server.arg("apn");
-  config.network.apnUser = apnUser;
-  config.network.apnPass = apnPass;
+  Config candidate = config;
+  candidate.network.roamingAlertEnabled = server.hasArg("roaming-alert-enabled");
+  candidate.network.autoDisableDataRoaming = server.hasArg("auto-disable-data-roaming");
+  candidate.network.allowSmsDataRoaming = server.hasArg("allow-sms-data-roaming");
+  candidate.network.signalCheckInterval = signalCheckInterval;
+  candidate.network.operatorMode = operatorMode;
+  candidate.network.radioMode = radioMode;
+  candidate.network.dataPolicy = dataPolicy;
+  if (server.hasArg("apn")) candidate.network.apn = server.arg("apn");
+  candidate.network.apnUser = apnUser;
+  candidate.network.apnPass = apnPass;
   
-  if (!saveConfigOrSendError()) return;
+  if (!saveConfigOrSendError(candidate)) return;
   LOGI("WEB", "web_network_updated");
   server.send(200, "application/json", "{\"success\":true,\"restartRequired\":true}");
 }
 
 void handleSetSMSFilterConfig() {
   touchActivity();
-  config.smsFilter.whitelistEnabled = server.hasArg("whitelist-enabled");
-  config.smsFilter.keywordFilterEnabled = server.hasArg("keyword-filter-enabled");
-  if (server.hasArg("whitelist")) config.smsFilter.whitelist = server.arg("whitelist");
-  if (server.hasArg("blockedKeywords")) config.smsFilter.blockedKeywords = server.arg("blockedKeywords");
+  Config candidate = config;
+  candidate.smsFilter.whitelistEnabled = server.hasArg("whitelist-enabled");
+  candidate.smsFilter.keywordFilterEnabled = server.hasArg("keyword-filter-enabled");
+  if (server.hasArg("whitelist")) candidate.smsFilter.whitelist = server.arg("whitelist");
+  if (server.hasArg("blockedKeywords")) candidate.smsFilter.blockedKeywords = server.arg("blockedKeywords");
 
-  if (!saveConfigOrSendError()) return;
+  if (!saveConfigOrSendError(candidate)) return;
   smsFilter.loadFromConfigStrings(config.smsFilter.whitelist, config.smsFilter.blockedKeywords);
   LOGI("WEB", "web_smsfilter_updated");
   server.send(200, "application/json", "{\"success\":true}");
@@ -948,25 +1003,26 @@ void handleSetSystemConfig() {
     server.send(400, "application/json", jsonError("web_err_webauth_password"));
     return;
   }
-  config.webAuth.enabled = webAuthEnabled;
+  Config candidate = config;
+  candidate.webAuth.enabled = webAuthEnabled;
   if (!webAuthUsername.isEmpty()) {
-    config.webAuth.username = webAuthUsername;
+    candidate.webAuth.username = webAuthUsername;
   }
   if (!webAuthPassword.isEmpty()) {
-    config.webAuth.password = webAuthPassword;
+    candidate.webAuth.password = webAuthPassword;
   }
 
-  config.reporting.dailyReportEnabled = server.hasArg("daily-report-enabled");
-  config.reporting.weeklyReportEnabled = server.hasArg("weekly-report-enabled");
-  config.reporting.reportHour = reportHour;
-  config.time.timezoneOffsetMinutes = timezoneOffsetMinutes;
-  config.debug.atCommandEcho = server.hasArg("at-command-echo");
-  config.sleep.enabled = server.hasArg("sleep-enabled");
-  config.sleep.timeout = sleepTimeout;
-  config.sleep.mode = sleepMode;
-  config.watchdog.timeout = watchdogTimeout;
+  candidate.reporting.dailyReportEnabled = server.hasArg("daily-report-enabled");
+  candidate.reporting.weeklyReportEnabled = server.hasArg("weekly-report-enabled");
+  candidate.reporting.reportHour = reportHour;
+  candidate.time.timezoneOffsetMinutes = timezoneOffsetMinutes;
+  candidate.debug.atCommandEcho = server.hasArg("at-command-echo");
+  candidate.sleep.enabled = server.hasArg("sleep-enabled");
+  candidate.sleep.timeout = sleepTimeout;
+  candidate.sleep.mode = sleepMode;
+  candidate.watchdog.timeout = watchdogTimeout;
 
-  if (!saveConfigOrSendError()) return;
+  if (!saveConfigOrSendError(candidate)) return;
   sleepManager.configure(config.sleep.enabled, config.sleep.timeout, config.sleep.mode);
   LOGI("WEB", "web_system_updated");
   watchdogManager.disableWatchdog();
@@ -1127,24 +1183,44 @@ void handleForwardSMS() {
     server.send(404, "application/json", jsonError("web_err_sms_not_found"));
     return;
   }
-  if (!SMSStorage::canManualForward(sms.status) || notificationManager.isSMSActive(sms.id)) {
-    server.send(400, "application/json", jsonError("web_sms_forward_fail"));
+  if (!SMSStorage::canManualForward(sms.status)) {
+    server.send(409, "application/json", jsonError("web_sms_forward_conflict"));
     return;
   }
   
   LOGI("WEB", "web_sms_forward_manual", id.c_str(), sms.sender.c_str());
-  if (!smsStorage.updateSMSStatus(smsId, SMSStatus::PENDING_FORWARD, getTimestampMsString(), "", sms.retryCount)) {
+  ForwardAdmission result = notificationManager.submitForward(sms.sender, sms.content, 0, smsId, true);
+  if (result == ForwardAdmission::StorageError) {
     server.send(500, "application/json", "{\"success\":false,\"error\":\"sms_storage_write_failed\"}");
     return;
   }
-  retryManager.cancelRetry(smsId);
-  bool queued = notificationManager.forwardSMS(sms.sender, sms.content, 0, smsId, true);
-  if (queued) {
-    LOGI("WEB", "web_sms_forward_success", id.c_str());
-    server.send(200, "application/json", "{\"success\":true}");
-  } else {
-    server.send(503, "application/json", jsonError("web_sms_forward_fail"));
+  if (result == ForwardAdmission::Rejected) {
+    server.send(409, "application/json", jsonError("web_sms_forward_conflict"));
+    return;
   }
+  DynamicJsonDocument doc(256);
+  doc["success"] = true; // admission only
+  doc["id"] = smsId;
+  doc["admission"] = result == ForwardAdmission::Queued ? "queued" : "deferred";
+  doc["delivered"] = false;
+  sendJsonDocument(202, doc);
+}
+
+void handleSMSForwardStatus() {
+  touchActivity();
+  int id = 0;
+  if (!readRequiredId(id)) return;
+  SMSRecord sms = smsStorage.getSMSById(id);
+  if (!sms.id) {
+    server.send(404, "application/json", jsonError("web_err_sms_not_found"));
+    return;
+  }
+  DynamicJsonDocument doc(256);
+  doc["id"] = sms.id;
+  doc["status"] = sms.status;
+  doc["delivered"] = SMSStorage::isSuccessStatus(sms.status);
+  doc["complete"] = SMSStorage::isTerminalStatus(sms.status);
+  sendJsonDocument(200, doc);
 }
 
 void handleResetSIM() {
@@ -1309,8 +1385,9 @@ void handleDebugEcho() {
     server.send(400, "application/json", jsonError("web_missing_enabled"));
     return;
   }
-  config.debug.atCommandEcho = enabled;
-  if (!saveConfigOrSendError()) return;
+  Config candidate = config;
+  candidate.debug.atCommandEcho = enabled;
+  if (!saveConfigOrSendError(candidate)) return;
 
   LOGI("WEB", enabled ? "web_at_echo_on" : "web_at_echo_off");
   server.send(200, "application/json", "{\"success\":true}");
@@ -1334,7 +1411,7 @@ void handleDebugLED() {
 void handleCheckSMS() {
   touchActivity();
   if (hasActiveModemAsyncJob()) {
-    server.send(409, "application/json", "{\"success\":false,\"error\":\"modem_job_busy\"}");
+    server.send(409, "application/json", jsonError("web_sms_check_unavailable"));
     return;
   }
   if (simState != SIM_STATE_READY) {
@@ -1343,7 +1420,9 @@ void handleCheckSMS() {
   }
   
   LOGI("WEB", "web_sms_check");
-  checkAllSMS();
-  
-  server.send(200, "application/json", jsonMessage("web_sms_check_started"));
+  if (!checkAllSMS()) {
+    server.send(409, "application/json", jsonError("web_sms_check_unavailable"));
+    return;
+  }
+  server.send(202, "application/json", jsonMessage("web_sms_check_started"));
 }

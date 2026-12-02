@@ -4,247 +4,184 @@ const assert = require('node:assert/strict');
 const { extractFunction, runCpp } = require('./host_cpp');
 const root = path.join(__dirname, '../sms_forwarder_esp32s3_sim7670g/src');
 const source = fs.readFileSync(path.join(root, 'sim7670g_manager.cpp'), 'utf8');
+const handler = fs.readFileSync(path.join(root, 'sms_handler.cpp'), 'utf8');
 const configLogs = source.split('\n').filter(line => line.includes('"net_cfg_cmd_'));
 assert.equal(configLogs.length, 5);
 for (const line of configLogs) assert.ok(line.includes('redactPdpCredentials(command.c_str())'), line);
-const processor = extractFunction(source, 'void processLine(String line)');
-runCpp(`
-#include <Arduino.h>
+
+// Run the actual READY scheduler, UART parser, synchronous URC demux and inbox module.
+runCpp(String.raw`
 #include <cassert>
+#include <deque>
 #include <iostream>
-#include "${path.join(root, 'millis_utils.h')}"
-#include "${path.join(root, 'at_response.h')}"
-#include "${path.join(root, 'input_validation.h')}"
+#include "${path.join(root, 'sms_inbox.h')}"
 #include "${path.join(root, 'pdp_auth.h')}"
+#define SIM7670G_MANAGER_H
+#define CONFIG_MANAGER_H
+#define LOG_MANAGER_H
 #define LOGI(...) ((void)0)
 #define LOGD(...) ((void)0)
 #define LOGW(...) ((void)0)
 #define LOGE(...) ((void)0)
-enum {LOG_DEBUG, LOG_WARN, LOG_ERROR};
-enum {SIM_STATE_READY, SIM_STATE_WAIT_AT_OK, SIM_STATE_INIT_CMDS, SIM_STATE_CONFIG_APN};
+enum {LOG_DEBUG, LOG_WARN};
+enum {SIM_STATE_IDLE, SIM_STATE_POWER_ON, SIM_STATE_WAIT_BOOT, SIM_STATE_WAIT_AT_OK,
+      SIM_STATE_INIT_CMDS, SIM_STATE_CONFIG_APN, SIM_STATE_READY};
 enum {DATA_POLICY_ALWAYS_OFF};
 struct { void addLog(int, const char*, const String&) {} } logManager;
 struct { void println(const String&) {} } Serial;
-struct {
-  struct { bool atCommandEcho = false; } debug;
-  struct { int dataPolicy = DATA_POLICY_ALWAYS_OFF; } network;
-} config;
-uint32_t tick = 0;
-uint32_t millis() { return tick; }
-void delay(uint32_t duration) { tick += duration; }
+struct { void updateStatus() {} } systemStatus;
+struct { void initNetwork() {} } networkManager;
 struct { void feedWatchdog() {} } watchdogManager;
+struct { struct { bool atCommandEcho = false; } debug; struct { int dataPolicy = 0; } network; } config;
 struct {
   std::string input;
-  std::vector<String> commands;
+  std::deque<String> commands;
   int available() { return input.size(); }
-  int read() { char value = input[0]; input.erase(0, 1); return value; }
+  char read() { char c = input[0]; input.erase(0, 1); return c; }
   void println(const String& command) { commands.push_back(command); }
   void flush() {}
 } sim7670g;
-int simState = SIM_STATE_READY;
-bool waitingForSMSRead = false, waitingForSMSDeleteResponse = false;
-bool waitingForResponse = false, manualATInProgress = false, smsSending = false, waitingForSMSStorageCount = false;
-bool manualCMGRMode = false, manualCMGLMode = false, manualCMGLReceiving = false, cmglReceiving = false;
-bool pendingSMSProcessing = false, awaitingCmtPdu = false, smsDeleteBackoff = false, simResetRequested = false;
-bool modemAsyncWorkerActive = false;
-uint32_t firstSMSTime = 0, cmtPduStartedMs = 0, smsDeleteRetryAt = 0, cmglStartTime = 0, manualCMGLStartTime = 0;
-int currentSMSIndex = 1, currentSMSDeleteIndex = -1, expectedPDULenChars = 0;
-int foundSMSCount = 0, currentCMGRIndex = 0, totalSMSCount = 0, maxSMSIndex = 50;
-constexpr int MAX_PENDING_SMS_INDEXES = 50, MAX_SMS_BUFFER_SIZE = 4096, MAX_PENDING_SMS_DELETES = 256;
-int pendingSMSCount = 0, pendingSMSIndexes[MAX_PENDING_SMS_INDEXES] = {};
-int pendingSMSDeleteCount = 0, pendingSMSDeleteIndexes[MAX_PENDING_SMS_DELETES] = {};
-uint32_t smsReadStartedMs = 0, smsDeleteStartedMs = 0;
-int cmdRetryCount = 0, atRetryCount = 0, initCmdIndex = 0, INIT_CMD_COUNT = 0;
-const char* initCmds[] = {"AT"};
-bool pdpApnConfigured = false, pdpAuthConfigured = false;
+uint32_t tick = 0, stateStartMs = 0, cmdSendMs = 0;
+uint32_t millis() { return tick; }
+void delay(uint32_t duration) { tick += duration; }
+int simState = SIM_STATE_READY, atRetryCount = 0, cmdRetryCount = 0, initCmdIndex = 0;
+const char* initCmds[] = {"AT+CMGF=0", "AT+CNMI=2,1,0,0,0"};
+const int INIT_CMD_COUNT = 2, MAX_SMS_BUFFER_SIZE = 10240;
+bool waitingForResponse = false, manualATInProgress = false, smsSending = false, simResetRequested = false;
+bool modemAsyncWorkerActive = false, pdpApnConfigured = false, pdpAuthConfigured = false;
+String rxBuffer;
 void changeState(int state) { simState = state; }
+void initSIM7670G() { resetSmsInbox(); simState = SIM_STATE_WAIT_BOOT; }
+void sendNetworkConfig() { simState = SIM_STATE_READY; }
+void resetNetworkConfigQueue() {}
 String currentNetworkConfigCommand() { return ""; }
 bool sendNextNetworkConfigCommand() { return false; }
 bool resendCurrentNetworkConfigCommand() { return false; }
-void sendNetworkConfig() {}
-void sendAT(const char* command) { waitingForResponse = true; sim7670g.println(command); }
-String smsReadBuffer, manualCMGLBuffer;
-int scans = 0, accepted = 0, lists = 0;
-std::vector<int> acceptedIndexes;
-String listResponse;
-void requestSMSFullScan() { scans++; }
-void requestPendingSMSFullScan(int) { scans++; }
-void queueSMSDelete(int index);
-void readSMSByIndex(int index);
-bool validatePduLength(const String&, int) { return true; }
-void storePendingCMTSMS(const String&) {}
-void handleRawSMSData(const String&, int index) { accepted++; acceptedIndexes.push_back(index); }
-void finishMultipartScan() {}
-void processCMGLResponse(const String& response) { lists++; listResponse = response; }
-${extractFunction(source, 'static bool isLikelyPduPayloadLine(')}
-${extractFunction(source, 'static bool processSmsUrc(')}
-${extractFunction(source, 'static void finishSMSListRead(')}
-${extractFunction(source, 'static void finishSMSRead(')}
-${extractFunction(source, 'static bool hasActiveModemTransaction()')}
-${extractFunction(source, 'static bool isModemBusyForStatus()')}
-${extractFunction(source, 'bool isModemAvailableForMaintenance()')}
-${extractFunction(source, 'static bool waitForSmsExpected(const char* expected, unsigned long timeoutMs, String& responseOut) {')}
-${extractFunction(source, 'void readSMSByIndex(int index) {')}
-${extractFunction(source, 'static bool readNextPendingSMS() {')}
-${extractFunction(source, 'void queueSMSDelete(int index) {')}
-${extractFunction(source, 'static bool sendNextSMSDelete() {')}
-${extractFunction(source, 'void checkAllSMS() {')}
-${processor}
-void finishMessage() {
-  processLine("+CMGR: 0,,20");
-  processLine("00112233445566778899001122334455");
-  processLine("OK");
+bool isModemAvailableForMaintenance();
+const String pdu = "000005912143F50000000000000000000AE3B0B9002AD00BA03F";
+constexpr SmsBank sm = SmsBank::SM, me = SmsBank::ME;
+std::vector<SmsSlot> accepted;
+int direct = 0, scansFinished = 0;
+bool admissionReady = true;
+void handleStoredPdu(const String& data, SmsSlot slot) {
+  assert(data == pdu && slot.valid());
+  if (admissionReady) { accepted.push_back(slot); queueSMSDelete(slot); }
+  else requestSMSFullScan();
+}
+void finishMultipartScan() { scansFinished++; }
+void forgetMultipartSlot(SmsSlot) {}
+void forgetMultipartSlots() {}
+void storePendingCMTSMS(const String& data) { assert(data == pdu); ++direct; }
+void processPendingCMTSMS() {}
+${extractFunction(handler, 'bool validatePduLength(')}
+#include "${path.join(root, 'sms_inbox.cpp')}"
+${['static bool hasActiveModemTransaction()', 'static bool isModemBusyForStatus()', 'bool isModemAvailableForMaintenance()',
+  'void sendAT(const char *cmd)', 'void processLine(String line)', 'void handleUartRx()', 'void simTask()',
+  'static bool waitForSmsExpected(const char* expected, unsigned long timeoutMs, String& responseOut) {']
+  .map(sig => extractFunction(source, sig)).join('\n')}
+
+void expect(const char* cmd) {
+  if (sim7670g.commands.empty() || sim7670g.commands.front() != cmd) {
+    std::cerr << "Expected " << cmd << " got " << (sim7670g.commands.empty() ? "<none>" : sim7670g.commands.front().c_str()) << std::endl;
+    std::abort();
+  }
+  sim7670g.commands.pop_front();
+}
+void step(const char* cmd) { simTask(); expect(cmd); assert(sim7670g.commands.empty()); }
+void quiet() { simTask(); assert(sim7670g.commands.empty()); }
+void counts(int n) { processLine("+CPMS: " + String(n) + ",10,0,10,0,10"); processLine("OK"); }
+void goodCnmi() { processLine("+CNMI: 2, 1, 0, 0, 0"); processLine("OK"); assert(smsReceptionConfirmed()); }
+void message() { processLine("+CMGR: 0,,25"); processLine(pdu); processLine("OK"); }
+void notify(const char* bank, int i) { processLine(String("+CMTI: \"") + bank + "\"," + String(i)); }
+void bootScan() {
+  step("AT+CPMS=\"SM\"");
+  counts(0); expect("AT+CPMS=\"ME\""); counts(0);
+  assert(!smsInboxBusy());
 }
 int main() {
-  assert(isModemAvailableForMaintenance());
-  for (bool* owner : {&waitingForResponse, &waitingForSMSRead, &waitingForSMSDeleteResponse,
-       &manualATInProgress, &smsSending, &manualCMGRMode, &manualCMGLMode, &awaitingCmtPdu,
-       &waitingForSMSStorageCount, &simResetRequested, &modemAsyncWorkerActive}) {
+  for (bool* owner : {&waitingForResponse, &manualATInProgress, &smsSending, &simResetRequested, &modemAsyncWorkerActive}) {
     *owner = true;
-    assert(!isModemAvailableForMaintenance());
+    assert(!isModemAvailableForMaintenance() && !checkAllSMS());
     *owner = false;
   }
   simState = SIM_STATE_INIT_CMDS;
-  assert(!isModemAvailableForMaintenance());
-  simState = SIM_STATE_READY;
-  processLine("+CMTI: \\"SM\\",0");
-  assert(pendingSMSProcessing && pendingSMSCount == 1 && pendingSMSIndexes[0] == 0);
-  processLine("+CMTI: \\"SM\\",0");
-  assert(pendingSMSCount == 1);
-  for (const char* invalid : {"+CMTI: \\"SM\\"", "+CMTI: \\"SM\\",", "+CMTI: \\"SM\\",bad",
-       "+CMTI: \\"SM\\",-1", "+CMTI: \\"SM\\",0x", "+CMTI: \\"SM\\",2147483648"}) {
-    processLine(invalid);
-    assert(pendingSMSCount == 1);
+  step("AT+CMGF=0"); processLine("OK");
+  for (int i = 0; i < 4; ++i) { step("AT+CNMI=2,1,0,0,0"); processLine("ERROR"); }
+  quiet(); // init retries exhausted; registration/READY independent of SMS setup
+  assert(simState == SIM_STATE_READY && !smsReceptionConfirmed());
+  step("AT+CNMI?"); processLine("+CNMI: 2,0,0,0,0"); processLine("OK"); expect("AT+CNMI=2,1,0,0,0");
+  assert(!checkAllSMS()); processLine("ERROR");
+  bootScan(); quiet();
+  tick = 30000;
+  smsSending = true; quiet(); smsSending = false; // BUSY does not consume interval
+  step("AT+CNMI?"); processLine("ERROR"); expect("AT+CNMI=2,1,0,0,0"); processLine("OK"); expect("AT+CNMI?");
+  processLine("+CNMI: 2,0,0,0,0"); processLine("OK"); quiet(); // no immediate repair loop
+  tick += 30000;
+  step("AT+CNMI?"); processLine("OK"); expect("AT+CNMI=2,1,0,0,0"); processLine("ERROR");
+  bootScan(); // catch-up despite no +CMTI
+  tick += 30000; step("AT+CNMI?"); processLine("+CNMI: 0,0,0,0,0"); processLine("OK");
+  expect("AT+CNMI=2,1,0,0,0"); processLine("OK"); expect("AT+CNMI?"); goodCnmi();
+
+  // Same index in two physical banks: never use the other bank's current CPMS setting.
+  notify("SM", 0); notify("SM", 0); notify("ME", 0); tick += 5000;
+  step("AT+CPMS=\"SM\""); processLine("OK"); step("AT+CMGR=0");
+  processLine("+CMT: ,25"); processLine(pdu); assert(direct == 1); message();
+  assert((accepted == std::vector<SmsSlot>{{sm,0}}));
+  step("AT+CMGD=0"); processLine("+CMS ERROR: 321");
+  notify("SM", 0); tick += 8000;
+  step("AT+CPMS=\"ME\""); processLine("OK"); step("AT+CMGR=0"); message();
+  step("AT+CMGD=0"); processLine("+CME ERROR: 10"); // ambiguous: rescan, never a naked retry
+  tick += 5000; step("AT+CPMS=\"SM\""); processLine("OK"); step("AT+CMGR=0"); message();
+  assert((accepted == std::vector<SmsSlot>{{sm,0},{me,0},{sm,0}}));
+  notify("SM", 0); // invalidate already queued delete
+  quiet(); tick += 5000; step("AT+CMGR=0");
+  processLine("+CMGR: 0,,25"); processLine(pdu); notify("SM",0); processLine("OK");
+  assert(accepted.size() == 3); tick += 5000; step("AT+CMGR=0"); message();
+  step("AT+CMGD=0"); notify("SM", 0); processLine("+CMS ERROR: invalid memory index");
+  tick += 5000; step("AT+CNMI?"); goodCnmi(); step("AT+CMGR=0"); admissionReady = false; message(); admissionReady = true;
+  assert(accepted.size() == 4); // no CMGD for unreadmitted data
+
+  // Sparse scans use 0..capacity; only an acknowledged, bank-qualified CPMS can start CMGR.
+  assert(checkAllSMS()); expect("AT+CPMS=\"SM\""); assert(!checkAllSMS());
+  processLine("OK"); expect("AT+CPMS?"); // modem returned bare OK; query must confirm name
+  processLine("+CPMS: \"ME\",1,10,\"SM\",0,10,\"SM\",0,10"); processLine("OK");
+  expect("AT+CPMS=\"ME\""); counts(1);
+  for (int i = 0; i <= 10; ++i) {
+    expect(("AT+CMGR=" + String(i)).c_str());
+    if (i < 10) processLine("+CMS ERROR: 321"); else message();
   }
-  pendingSMSCount = 0;
-  pendingSMSProcessing = false;
-  processLine("+CMTI: \\"SM\\",8");
-  assert(pendingSMSProcessing && pendingSMSCount == 1);
-  waitingForSMSRead = true;
-  processLine("+CMGR: 0,,20");
-  String before = smsReadBuffer;
-  processLine("+CMTI: \\"SM\\",9");
-  assert(smsReadBuffer == before && pendingSMSCount == 2);
-  processLine("+CMS ERROR: 321");
-  assert(!waitingForSMSRead && smsReadBuffer.isEmpty() && accepted == 0 && scans > 0);
-  waitingForSMSDeleteResponse = true;
-  currentSMSDeleteIndex = 12;
-  processLine("+CME ERROR: 10");
-  assert(!waitingForSMSDeleteResponse && pendingSMSDeleteIndexes[0] == 12 && smsDeleteBackoff);
-  pendingSMSDeleteCount = 0;
-  currentSMSIndex = -1;
-  waitingForSMSRead = true;
-  processLine("+CMGL: 1,0,,20");
-  processLine("00112233445566778899001122334455");
-  assert(cmglReceiving);
-  processLine("OK");
-  assert(!waitingForSMSRead && !cmglReceiving && lists == 1);
-  assert(listResponse.indexOf("001122") >= 0);
-  manualCMGLMode = true;
-  processLine("+CMGL: 1,0,,20");
-  processLine("+CMS ERROR: 500");
-  assert(!manualCMGLMode && !manualCMGLReceiving && lists == 1 && manualCMGLBuffer.isEmpty());
-  manualCMGLMode = true;
-  processLine("+CMGL: 1,0,,20");
-  processLine("OK");
-  assert(!manualCMGLMode && !manualCMGLReceiving && lists == 2);
-  processLine("+CMT: ,20");
-  assert(awaitingCmtPdu);
-  currentSMSIndex = 7;
-  waitingForSMSRead = true;
-  processLine("+CMGR: 0,,20");
-  assert(!awaitingCmtPdu);
-  processLine("00112233445566778899001122334455");
-  processLine("OK");
-  assert(accepted == 1 && !waitingForSMSRead);
+  assert(!smsInboxBusy() && (accepted.back() == SmsSlot{me,10}));
+  // Unknown aggregate memory cannot authorize a physical delete.
+  notify("MT", 10); quiet();
+  for (const char* bad : {"+CMTI:", "+CMTI: \"SM\",", "+CMTI: \"SM\",bad", "+CMTI: \"SM\",-1", "+CMTI: \"SM\",2147483648"}) processLine(bad);
+  processLine("+CMGL: 0,0,,25"); quiet(); // unsolicited list never steals the UART
+  queueSMSDelete({sm,4}); step("AT+CPMS=\"SM\"");
+  sim7670g.input = "OK\r\n+CMTI: \"SM\",4\r\n"; handleUartRx(); tick += 5000;
+  // A periodic CNMI query may be due; it is serialized too.
+  simTask(); if (!sim7670g.commands.empty() && sim7670g.commands.front() == "AT+CNMI?") { expect("AT+CNMI?"); goodCnmi(); simTask(); }
+  expect("AT+CMGR=4"); processLine("+CMS ERROR: 321");
+  notify("ME",4); tick += 5000; step("AT+CPMS=\"ME\""); processLine("ERROR"); quiet();
+
+  // Without a fresh indication an ambiguous delete must also go through admission again.
+  resetSmsInbox(); noteSmsInitCommand(initCmds[0]); step("AT+CNMI?"); goodCnmi(); bootScan();
+  notify("ME",4); tick += 5000; step("AT+CMGR=4"); message();
+  step("AT+CMGD=4"); processLine("+CMS ERROR: 500"); tick += 10000; quiet();
+  tick += 45000; step("AT+CNMI?"); goodCnmi(); step("AT+CPMS=\"SM\""); counts(1);
+  expect("AT+CMGR=0"); processLine("+CMGR: 2,,25"); processLine(pdu); processLine("OK"); // outgoing, not ours
+  expect("AT+CPMS=\"ME\""); counts(1);
+  for (int i = 0; i < 4; ++i) { expect(("AT+CMGR=" + String(i)).c_str()); processLine("+CMS ERROR: 321"); }
+  expect("AT+CMGR=4"); const auto before = accepted.size(); message(); assert(accepted.size() == before + 1);
+  step("AT+CMGD=4"); processLine("OK"); quiet();
+
   String response;
-  sim7670g.input = "\\r\\n+CMTI: \\"SM\\",22\\r\\n+CMGS: 17\\r\\nOK\\r\\n";
-  assert(waitForSmsExpected("+CMGS:", 50, response));
-  assert(response.indexOf("+CMGS: 17") >= 0 && response.indexOf("OK") >= 0 && response.indexOf("CMTI") < 0);
-  sim7670g.input = "\\r\\n+CMGS: 18\\r\\n";
-  tick = UINT32_MAX - 10;
-  assert(!waitForSmsExpected("+CMGS:", 50, response) && simResetRequested && isModemBusyForStatus());
-  simResetRequested = false;
-  sim7670g.input = "\\r\\n+CMS ERROR: 500\\r\\n";
-  assert(!waitForSmsExpected("OK", 50, response) && !simResetRequested);
-  sim7670g.input = "\\r\\n> ";
-  assert(waitForSmsExpected(">", 50, response));
-  pendingSMSCount = 0;
-  pendingSMSProcessing = false;
-  processLine("+CMTI: \\"SM\\", 0");
-  assert(pendingSMSCount == 1);
-  pendingSMSProcessing = false;
-  assert(readNextPendingSMS());
-  assert(currentSMSIndex == 0 && waitingForSMSRead && pendingSMSCount == 0);
-  assert(sim7670g.commands.back() == "AT+CMGR=0");
-  finishMessage();
-  assert(!waitingForSMSRead && acceptedIndexes.back() == 0);
-
-  smsDeleteBackoff = false;
-  queueSMSDelete(-1);
-  queueSMSDelete(0);
-  queueSMSDelete(0);
-  assert(pendingSMSDeleteCount == 1);
-  assert(sendNextSMSDelete() && sim7670g.commands.back() == "AT+CMGD=0");
-  queueSMSDelete(0);
-  assert(pendingSMSDeleteCount == 0);
-  processLine("+CMS ERROR: 500");
-  assert(currentSMSDeleteIndex == -1 && pendingSMSDeleteCount == 1 && smsDeleteBackoff);
-  assert(pendingSMSDeleteIndexes[0] == 0 && !sendNextSMSDelete());
-  tick += 10000;
-  assert(sendNextSMSDelete() && sim7670g.commands.back() == "AT+CMGD=0");
-  processLine("OK");
-  assert(!waitingForSMSDeleteResponse && pendingSMSDeleteCount == 0);
-  queueSMSDelete(0);
-  assert(sendNextSMSDelete());
-  processLine("OK");
-
-  checkAllSMS();
-  assert(waitingForSMSStorageCount && sim7670g.commands.back() == "AT+CPMS?");
-  processLine("+CPMS: \\"SM\\",1,10,\\"SM\\",1,10,\\"SM\\",1,10");
-  assert(totalSMSCount == 1 && maxSMSIndex == 10 && !waitingForSMSRead);
-  processLine("OK");
-  assert(!waitingForResponse && !waitingForSMSStorageCount && manualCMGRMode);
-  assert(currentSMSIndex == 0 && sim7670g.commands.back() == "AT+CMGR=0");
-  size_t commandCount = sim7670g.commands.size();
-  finishMessage();
-  assert(!waitingForSMSRead && !manualCMGRMode && acceptedIndexes.back() == 0);
-  assert(sim7670g.commands.size() == commandCount);
-
-  // Sparse zero-based and one-based stores must both retain their last slot.
-  for (int lastSlot : {9, 10}) {
-    checkAllSMS();
-    processLine("+CPMS: \\"SM\\",1,10,\\"SM\\",1,10,\\"SM\\",1,10");
-    processLine("OK");
-    for (int slot = 0; slot < lastSlot; slot++) {
-      assert(waitingForSMSRead && currentSMSIndex == slot && manualCMGRMode);
-      processLine(slot == 0 ? "+CMS ERROR: invalid memory index" : "OK");
-    }
-    assert(currentSMSIndex == lastSlot);
-    commandCount = sim7670g.commands.size();
-    finishMessage();
-    assert(!waitingForSMSRead && !manualCMGRMode && acceptedIndexes.back() == lastSlot);
-    assert(sim7670g.commands.size() == commandCount);
-  }
-  checkAllSMS();
-  processLine("+CPMS: \\"SM\\",1,10,\\"SM\\",1,10,\\"SM\\",1,10");
-  processLine("OK");
-  for (int slot = 0; slot <= 10; slot++) {
-    assert(currentSMSIndex == slot && waitingForSMSRead);
-    processLine("+CMS ERROR: invalid memory index");
-  }
-  assert(!waitingForSMSRead && !manualCMGRMode);
-  checkAllSMS();
-  processLine("+CPMS: \\"SM\\",0,10,\\"SM\\",0,10,\\"SM\\",0,10");
-  commandCount = sim7670g.commands.size();
-  processLine("OK");
-  assert(!waitingForSMSRead && !manualCMGRMode && sim7670g.commands.size() == commandCount);
-  processLine("+CMGL:0,0,,20");
-  assert(waitingForSMSRead && currentSMSIndex == 0);
-  finishMessage();
-  commandCount = sim7670g.commands.size();
-  processLine("+CMGL: bad,0,,20");
-  assert(!waitingForSMSRead && sim7670g.commands.size() == commandCount);
-  std::cout << "SMS AT response ownership and terminal-state tests passed.\\n";
+  sim7670g.input = "\r\n+CMTI: \"SM\",22\r\n+CMGS: 7\r\nOK\r\n";
+  assert(waitForSmsExpected("+CMGS:",50,response) && response.indexOf("CMTI") < 0 && response.indexOf("+CMGS") >= 0);
+  sim7670g.input = "+CMS ERROR: 500\r\n"; assert(!waitForSmsExpected("OK",50,response));
+  sim7670g.input = "> "; assert(waitForSmsExpected(">",50,response));
+  tick = UINT32_MAX-10; sim7670g.input.clear(); assert(!waitForSmsExpected("OK",50,response) && simResetRequested);
+  quiet(); assert(!smsReceptionConfirmed() && simState == SIM_STATE_WAIT_BOOT);
+  simState = SIM_STATE_READY; step("AT+CMGF=0"); processLine("OK"); expect("AT+CNMI?");
+  assert(!checkAllSMS()); tick += 10001; quiet(); assert(simState == SIM_STATE_WAIT_BOOT);
+  std::cout << "SMS bank ownership, slot reuse, CNMI repair, scans and UART arbitration passed.\n";
 }
 `);

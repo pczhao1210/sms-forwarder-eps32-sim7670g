@@ -18,7 +18,8 @@
 // 数据结构定义
 struct LongSMSFragment {
   String content;
-  std::vector<int> smsIndexes;
+  std::vector<SmsSlot> slots;
+  bool direct = false;
   int totalParts;
   int dcs;
   bool conflict = false;
@@ -49,7 +50,7 @@ struct CMTData {
 // 前向声明
 String extractRawContent(const String& rawData);
 static String decodePduContent(const PDUInfo& info);
-static void handleReceivedPDU(const String& pduHex, int smsIndex, bool listEntry = false);
+static void handleReceivedPDU(const String& pduHex, SmsSlot slot, bool listEntry = false);
 String decode7Bit(const String& hexData, int length);
 String decode7BitWithOffset(const String& hexData, int septetCount, int skipBits);
 String decode8Bit(const String& hexData, int length);
@@ -58,15 +59,13 @@ bool isLongSMSPDU(const String& pduData);
 PDUInfo parsePDU(const String& pduData);
 CMTData parseCMTData(const String& cmtData);
 void handleCMTPDU(const String& pduHex);
-void deleteSMS(int index);
-bool processSingleSMS(const String& sender, const String& content, int smsIndex);
+bool processSingleSMS(const String& sender, const String& content, SmsSlot slot);
 bool isLongSMS(const String& pduData);
-static void handleLongSMSFragment(const PDUInfo& info, int smsIndex, bool listEntry);
+static void handleLongSMSFragment(const PDUInfo& info, SmsSlot slot, bool listEntry);
 static bool admitMultipartGroup(const String& sender, const std::map<int, LongSMSFragment>& fragments);
 void finishMultipartScan();
-void startCMGLRead();
-void processCMGLResponse(const String& response);
-void processSingleCMGLEntry(const String& entry);
+void processCMGLResponse(const String& response, SmsBank bank);
+void processSingleCMGLEntry(const String& entry, SmsBank bank);
 String extractCMTSender(const String& cmtData);
 String extractCMTPDU(const String& cmtData);
 void handleCMTSMS(const String& cmtData);
@@ -77,36 +76,12 @@ static int getAlphaAddressSeptetCount(int oaLenSemiOctets, int addrBytes);
 static void appendUtf8CodePoint(String& out, uint32_t codePoint);
 static uint32_t decodeWindows1252Byte(uint8_t byteValue);
 
-// 全局变量用于处理短信读取响应（已移动到sim7670g_manager.cpp）
-extern bool waitingForSMSRead;
-extern bool manualCMGRMode;
-extern int currentSMSIndex;
-extern String smsReadBuffer;
-
-// CMGL超时处理变量（在sim7670g_manager.cpp中定义）
-extern unsigned long cmglStartTime;
-extern const unsigned long CMGL_TIMEOUT;
-extern bool cmglReceiving;
-
-// 批量读取短信的状态变量（已废弃，使用CMGL模式）
-// int batchReadIndex = 0;
-// int batchReadTotal = 0;
-
 std::map<String, std::map<int, std::map<int, LongSMSFragment>>> longSMSBuffer;
 static const unsigned long LONG_SMS_FRAGMENT_TIMEOUT_MS = 5UL * 60UL * 1000UL;
 static const int MAX_CMT_SESSION_PARTS = 12;
-// SIM slots include 0; direct CMT and assembled messages have no individual slot.
-static const int NO_SIM_SMS_INDEX = -1;
 
-
-
-
-
-// 处理原始短信数据
-void handleRawSMSData(const String& rawData, int smsIndex) {
-  LOGD("SMS_PARSE", "sms_parse_start", String(smsIndex).c_str(), String(rawData.length()).c_str());
-  
-  handleReceivedPDU(extractRawContent(rawData), smsIndex);
+void handleStoredPdu(const String& pdu, SmsSlot slot) {
+  handleReceivedPDU(pdu, slot);
 }
 
 // 判断是否为长短信
@@ -116,7 +91,7 @@ bool isLongSMS(const String& pduData) {
 }
 
 // 处理长短信分片
-static void handleLongSMSFragment(const PDUInfo& info, int smsIndex, bool listEntry) {
+static void handleLongSMSFragment(const PDUInfo& info, SmsSlot slot, bool listEntry) {
   if (info.seq <= 0 || info.seq > info.total) {
     LOGW("LONG_SMS", "long_sms_parse_fail");
     requestSMSFullScan();
@@ -132,7 +107,8 @@ static void handleLongSMSFragment(const PDUInfo& info, int smsIndex, bool listEn
   }
   LongSMSFragment fragment;
   fragment.content = decodePduContent(info);
-  if (smsIndex >= 0) fragment.smsIndexes.push_back(smsIndex);
+  fragment.direct = !slot.valid();
+  if (slot.valid()) fragment.slots.push_back(slot);
   fragment.totalParts = info.total;
   fragment.dcs = info.dcs;
   fragment.timestamp = millis();
@@ -151,16 +127,17 @@ static void handleLongSMSFragment(const PDUInfo& info, int smsIndex, bool listEn
       requestSMSFullScan();
       return;
     }
-    auto& indexes = existing->second.smsIndexes;
-    if (smsIndex >= 0 && std::find(indexes.begin(), indexes.end(), smsIndex) == indexes.end()) {
-      indexes.push_back(smsIndex);
+    existing->second.direct |= fragment.direct;
+    auto& indexes = existing->second.slots;
+    if (slot.valid() && std::find(indexes.begin(), indexes.end(), slot) == indexes.end()) {
+      indexes.push_back(slot);
     }
   } else {
     group[info.seq] = fragment;
     LOGI("LONG_SMS", "long_sms_store_fragment",
          String(info.seq).c_str(), String(info.total).c_str(), String(info.ref).c_str());
   }
-  if (!listEntry && !manualCMGRMode && admitMultipartGroup(info.sender, group)) {
+  if (!listEntry && !smsScanInProgress() && admitMultipartGroup(info.sender, group)) {
     auto& groups = longSMSBuffer[info.sender];
     groups.erase(info.ref);
     if (groups.empty()) longSMSBuffer.erase(info.sender);
@@ -183,9 +160,9 @@ static bool admitMultipartGroup(const String& sender, const std::map<int, LongSM
     }
   }
   
-  if (!processSingleSMS(sender, fullContent, NO_SIM_SMS_INDEX)) return false;
+  if (!processSingleSMS(sender, fullContent, {})) return false;
   for (const auto& fragment : fragments) {
-    for (int index : fragment.second.smsIndexes) deleteSMS(index);
+    for (SmsSlot slot : fragment.second.slots) queueSMSDelete(slot);
   }
   return true;
 }
@@ -203,8 +180,36 @@ void finishMultipartScan() {
   }
 }
 
+// Slot reuse revokes ownership even if the group hasn't finished assembling.
+// A direct copy or a duplicate in a different physical slot remains usable.
+void forgetMultipartSlot(SmsSlot slot) {
+  for (auto sender = longSMSBuffer.begin(); sender != longSMSBuffer.end();) {
+    auto& groups = sender->second;
+    for (auto group = groups.begin(); group != groups.end();) {
+      auto& parts = group->second;
+      for (auto part = parts.begin(); part != parts.end();) {
+        auto& slots = part->second.slots;
+        if (slot.valid()) slots.erase(std::remove(slots.begin(), slots.end(), slot), slots.end());
+        else slots.clear();
+        // A conflicting copy may still exist in a different slot. Keep the
+        // blocker until normal group expiry; never resolve ambiguity by rereading one slot.
+        if (slots.empty() && !part->second.direct && !part->second.conflict) part = parts.erase(part);
+        else ++part;
+      }
+      if (parts.empty()) group = groups.erase(group);
+      else ++group;
+    }
+    if (groups.empty()) sender = longSMSBuffer.erase(sender);
+    else ++sender;
+  }
+}
+
+void forgetMultipartSlots() {
+  forgetMultipartSlot({});
+}
+
 // 处理AT+CMGL="ALL"响应
-void processCMGLResponse(const String& response) {
+void processCMGLResponse(const String& response, SmsBank bank) {
   LOGI("SMS_CMGL", "sms_cmgl_process_start", String(response.length()).c_str());
   
   // 按行分割响应
@@ -222,7 +227,7 @@ void processCMGLResponse(const String& response) {
     if (line.startsWith("+CMGL:")) {
       // 处理前一条短信
       if (!currentSMS.isEmpty()) {
-        processSingleCMGLEntry(currentSMS);
+        processSingleCMGLEntry(currentSMS, bank);
         smsCount++;
       }
       // 开始新的短信
@@ -237,7 +242,7 @@ void processCMGLResponse(const String& response) {
   
   // 处理最后一条短信
   if (!currentSMS.isEmpty()) {
-    processSingleCMGLEntry(currentSMS);
+    processSingleCMGLEntry(currentSMS, bank);
     smsCount++;
   }
   
@@ -246,20 +251,20 @@ void processCMGLResponse(const String& response) {
 }
 
 // 处理单条CMGL条目
-void processSingleCMGLEntry(const String& entry) {
+void processSingleCMGLEntry(const String& entry, SmsBank bank) {
   // 提取索引、发送方和内容
   int commaPos = entry.indexOf(',');
   String indexStr = commaPos >= 6 ? entry.substring(6, commaPos) : String();
   indexStr.trim();
-  int smsIndex = NO_SIM_SMS_INDEX;
-  if (!entry.startsWith("+CMGL:") ||
+  int smsIndex = -1;
+  if (bank == SmsBank::None || !entry.startsWith("+CMGL:") ||
       !parseNonNegativeIntInput(indexStr.c_str(), indexStr.length(), smsIndex)) {
     LOGW("SMS_CMGL", "sms_invalid_index");
     requestSMSFullScan();
     return;
   }
   
-  handleReceivedPDU(extractRawContent(entry), smsIndex, true);
+  handleReceivedPDU(extractRawContent(entry), {bank, smsIndex}, true);
 }
 
 // 检查是否为长短信PDU
@@ -400,7 +405,7 @@ bool isValidSMSContent(const String& content) {
 }
 
 // 处理单条短信
-bool processSingleSMS(const String& sender, const String& content, int smsIndex) {
+bool processSingleSMS(const String& sender, const String& content, SmsSlot slot) {
   String timestamp = getTimestampMsString();
   String status = SMSStatus::PENDING_FORWARD;
   String storedContent = content;
@@ -435,7 +440,7 @@ bool processSingleSMS(const String& sender, const String& content, int smsIndex)
     notificationManager.forwardSMS(sender, content, 0, recordId, false);
   }
 
-  if (smsIndex >= 0) deleteSMS(smsIndex);
+  if (slot.valid()) queueSMSDelete(slot);
   return true;
 }
 
@@ -452,7 +457,7 @@ static String normalizeSender(const String& sender) {
   for (int i = 0; i < s.length(); i++) {
     unsigned char c = (unsigned char)s.charAt(i);
     if ((c >= '0' && c <= '9')) {
-      digits += c;
+      digits += static_cast<char>(c);  // Arduino String appends unsigned char as a decimal number.
     } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
       hasLetter = true;
     } else if (c >= 0x80) {
@@ -465,6 +470,22 @@ static String normalizeSender(const String& sender) {
     return keepPlus ? ("+" + digits) : digits;
   }
   return "Unknown";
+}
+
+// 3GPP TS 23.038 §4: MWI bit 3 indicates activity, not the alphabet.
+enum class SmsAlphabet { Gsm7, EightBit, Ucs2, Compressed };
+
+static SmsAlphabet smsAlphabet(int dcs) {
+  if (dcs < 0x80) {  // General and automatic-deletion groups
+    if (dcs & 0x20) return SmsAlphabet::Compressed; // Not supported; retain the SIM copy.
+    if ((dcs & 0x0c) == 0x08) return SmsAlphabet::Ucs2;
+    if ((dcs & 0x0c) == 0x04) return SmsAlphabet::EightBit;
+  } else if ((dcs >> 4) == 0xe) {
+    return SmsAlphabet::Ucs2; // Store MWI, UCS2
+  } else if ((dcs >> 4) == 0xf && (dcs & 0x04)) {
+    return SmsAlphabet::EightBit; // Class coding: bit 2 selects the alphabet.
+  }
+  return SmsAlphabet::Gsm7; // Includes C/D MWI groups and reserved codings.
 }
 
 // 解析完整PDU并提取用户数据
@@ -550,7 +571,9 @@ PDUInfo parsePDU(const String& pduData) {
     uint8_t udl = p[idx++];
     info.udl = udl;
 
-    bool is7bit = ((info.dcs & 0x0C) == 0x00);
+    SmsAlphabet alphabet = smsAlphabet(info.dcs);
+    if (alphabet == SmsAlphabet::Compressed) return info;
+    bool is7bit = alphabet == SmsAlphabet::Gsm7;
     int udBytes = is7bit ? (int)((udl * 7 + 7) / 8) : udl;
     if (idx + udBytes > p.size()) return info;
 
@@ -618,10 +641,11 @@ static String decodePduContent(const PDUInfo& info) {
   if (info.userData.isEmpty()) return "";
   
   // 根据DCS解码
-  if ((info.dcs & 0x0C) == 0x08) {
+  SmsAlphabet alphabet = smsAlphabet(info.dcs);
+  if (alphabet == SmsAlphabet::Ucs2) {
     return decodeUCS2BE(info.userData);
   }
-  if ((info.dcs & 0x0C) == 0x04) {
+  if (alphabet == SmsAlphabet::EightBit) {
     return decode8Bit(info.userData, info.userData.length() / 2);
   }
   return decode7BitWithOffset(info.userData, info.septetCount, info.skipBits);
@@ -817,42 +841,6 @@ String extractRawContent(const String& rawData) {
   return "";
 }
 
-// 删除已读短信
-void deleteSMS(int index) {
-  if (index < 0) {
-    LOGD("SMS_DEL", "sms_delete_skip_cmt", String(index).c_str());
-    return;
-  }
-  
-  queueSMSDelete(index);
-}
-
-
-
-
-
-// 使用AT+CMGL="ALL"读取所有短信
-void startCMGLRead() {
-  extern HardwareSerial sim7670g;
-  
-  LOGI("SMS_CMGL", "sms_cmgl_start_all");
-  
-  smsReadBuffer = "";
-  
-  // 发送AT+CMGL="ALL"指令
-  if (config.debug.atCommandEcho) {
-    logManager.addLog(LOG_DEBUG, "AT_TX", "AT+CMGL=\"ALL\"");
-  }
-  
-  sim7670g.println("AT+CMGL=\"ALL\"");
-  sim7670g.flush();
-  
-  waitingForSMSRead = true;
-  currentSMSIndex = -1; // 标记为CMGL模式
-  cmglReceiving = false;
-  cmglStartTime = 0;
-}
-
 // 验证PDU长度
 bool validatePduLength(const String &pduHex, int tpduLength) {
   String pdu = pduHex;
@@ -992,13 +980,13 @@ String storeSegmentAndAssemble(const String& sender, uint16_t ref, uint8_t total
 }
 
 // 处理CMT PDU数据
-static void handleReceivedPDU(const String& pduHex, int smsIndex, bool listEntry) {
+static void handleReceivedPDU(const String& pduHex, SmsSlot slot, bool listEntry) {
   // 从PDU解析所有信息
   PDUInfo info = parsePDU(pduHex);
   
   if (!info.valid) {
     LOGW("SMS_CMT", "sms_cmt_sender_parse_fail");
-    if (smsIndex >= 0) requestSMSFullScan();
+    if (slot.valid()) requestSMSFullScan();
     return;
   }
   
@@ -1012,14 +1000,14 @@ static void handleReceivedPDU(const String& pduHex, int smsIndex, bool listEntry
          String(info.seq).c_str(),
          String(info.total).c_str());
     
-    handleLongSMSFragment(info, smsIndex, listEntry);
+    handleLongSMSFragment(info, slot, listEntry);
   } else {
-    processSingleSMS(info.sender, decodePduContent(info), smsIndex);
+    processSingleSMS(info.sender, decodePduContent(info), slot);
   }
 }
 
 void handleCMTPDU(const String& pduHex) {
-  handleReceivedPDU(pduHex, NO_SIM_SMS_INDEX);
+  handleReceivedPDU(pduHex, {});
 }
 
 // 处理CMT短信数据

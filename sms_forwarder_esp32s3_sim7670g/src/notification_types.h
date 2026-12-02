@@ -4,6 +4,7 @@
 #include <cstdint>
 
 enum class NotificationKind { Sms, System, DailyReport, WeeklyReport, RoamingAlert, Test };
+enum class ForwardAdmission { Queued, Deferred, Rejected, StorageError };
 
 struct NotificationTestResult {
   uint32_t id = 0;

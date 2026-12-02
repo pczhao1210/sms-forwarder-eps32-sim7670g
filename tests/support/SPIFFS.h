@@ -16,6 +16,24 @@ struct String : std::string {
   using std::string::string;
   String() = default;
   String(const std::string& value) : std::string(value) {}
+  using std::string::operator+=;
+  String& operator+=(unsigned char value) { append(std::to_string(value)); return *this; }
+#ifdef TEST_STRING_ALLOC_FAILURE
+  inline static const char* failAssign = nullptr;
+  String& operator=(const char* text) {
+    if (failAssign && text && strcmp(text, failAssign) == 0) clear();
+    else assign(text ? text : "");
+    return *this;
+  }
+#endif
+  void toLowerCase() {
+    for (char& c : *this) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  using std::string::replace;
+  void replace(const String& from, const String& to) {
+    if (from.empty()) return;
+    for (size_t pos = 0; (pos = find(from, pos)) != npos; pos += to.size()) replace(pos, from.size(), to);
+  }
   template <typename Value, std::enable_if_t<std::is_integral_v<Value>, int> = 0>
   String(Value value) : std::string(std::to_string(value)) {}
   bool isEmpty() const { return empty(); }

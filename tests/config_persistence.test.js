@@ -8,9 +8,12 @@ if (!process.env.ARDUINOJSON_HEADER) throw new Error('Set ARDUINOJSON_HEADER to 
 runCpp(`
 #include <cassert>
 #include <iostream>
+#define TEST_STRING_ALLOC_FAILURE
 #include <ArduinoJson.h>
 #include "${path.join(root, 'config_manager.h')}"
+#include "spiffs_stat.h"
 #include "${path.join(root, 'verified_file.h')}"
+#undef stat
 struct { void println(const char*) {} } Serial;
 const String& getBootstrapWebPassword() { static String password = "admin1234"; return password; }
 String legacyBootstrapWebPassword;
@@ -34,19 +37,19 @@ int esp_partition_read(const esp_partition_t*, size_t offset, void* dest, size_t
   return ESP_OK;
 }
 ${extractFunction(source, 'static bool isSpiffsPartitionErased()')}
-${extractFunction(source, 'static bool configSectionExists(')}
-template <typename T>
-${extractFunction(source, 'static void assignIfPresent(')}
 template <typename T>
 ${extractFunction(source, 'static bool configFieldsHaveType(')}
-${extractFunction(source, 'static bool readConfigDocument(')}
+${extractFunction(source, 'static bool validConfigDocument(')}
+${source.match(/^enum class ConfigRead .*;$/m)[0]}
+${extractFunction(source, 'static ConfigRead readConfigDocument(')}
 template <typename TDoc>
 ${extractFunction(source, 'static void populateConfigDocument(')}
 ${extractFunction(source, 'static int clampIntValue(')}
-${extractFunction(source, 'static void normalizeConfigValues()')}
+${extractFunction(source, 'static void normalizeConfigValues(')}
 ${extractFunction(source, 'void setDefaultConfig()')}
 ${extractFunction(source, 'bool saveConfig()')}
-${extractFunction(source, 'void loadConfig()')}
+${extractFunction(source, 'bool saveConfig(Config&')}
+${extractFunction(source, 'bool loadConfig()')}
 ${extractFunction(source, 'String exportConfigAsJson(')}
 bool initBootstrapCredentials() { return true; }
 void printBootstrapAccess() {}
@@ -63,6 +66,45 @@ int main() {
   flashReadable = true;
   SPIFFS.mountAttempts.clear();
   assert(initConfig() && (SPIFFS.mountAttempts == std::vector<bool>{false, true}));
+  const auto saved = SPIFFS.files.at(CONFIG_PATH);
+  for (bool withBackup : {false, true}) {
+    if (withBackup) SPIFFS.files[CONFIG_BACKUP_PATH] = std::make_shared<std::string>("{}");
+    const auto files = SPIFFS.files;
+    FakeFS::readFailureFile = saved.get();
+    for (size_t cut = 0; cut < saved->size(); ++cut) {
+      FakeFS::readRemaining = cut;
+      assert(!initConfig() && SPIFFS.files == files);
+    }
+    FakeFS::readFailureFile = nullptr;
+    FakeFS::failOpen = true;
+    assert(!initConfig() && SPIFFS.files == files);
+    FakeFS::failOpen = false;
+    String::failAssign = "https://api.day.app";
+    assert(!initConfig() && SPIFFS.files == files);
+    String::failAssign = nullptr;
+    failSpiffsStat = true;
+    assert(!initConfig() && SPIFFS.files == files);
+    failSpiffsStat = false;
+    SPIFFS.files[CONFIG_PATH] = std::make_shared<std::string>("{\\\"lang\\\":\\\"" + std::string(20000, 'a') + "\\\"}");
+    const auto oversized = SPIFFS.files;
+    assert(!initConfig() && SPIFFS.files == oversized); // parser OOM is not corruption
+    SPIFFS.files[CONFIG_PATH] = saved;
+  }
+  SPIFFS.files.clear();
+  SPIFFS.files[CONFIG_CORRUPT_PATH] = std::make_shared<std::string>("not JSON");
+  assert(!initConfig() && !SPIFFS.exists(CONFIG_PATH));
+  SPIFFS.files.clear();
+  FakeFS::writeRemaining = 0;
+  assert(!initConfig() && !SPIFFS.exists(CONFIG_PATH));
+  FakeFS::writeRemaining = std::numeric_limits<size_t>::max();
+  SPIFFS.files[CONFIG_PATH] = std::make_shared<std::string>("truncated");
+  SPIFFS.files[CONFIG_TMP_PATH] = saved;
+  FakeFS::readFailureFile = saved.get();
+  FakeFS::readRemaining = 8;
+  const auto beforeRecovery = SPIFFS.files;
+  assert(!initConfig() && SPIFFS.files == beforeRecovery);
+  FakeFS::readFailureFile = nullptr;
+  assert(initConfig() && SPIFFS.files.at(CONFIG_PATH) == saved && SPIFFS.exists(CONFIG_CORRUPT_PATH));
   for (int failure = 0; failure < 4; failure++) {
     SPIFFS.files.clear();
     FakeFS::writeRemaining = std::numeric_limits<size_t>::max();
@@ -84,7 +126,7 @@ int main() {
     DynamicJsonDocument doc(16384);
     const char* recovery = SPIFFS.exists(CONFIG_PATH) ? CONFIG_PATH : CONFIG_BACKUP_PATH;
     assert(*SPIFFS.files.at(recovery) == original);
-    assert(readConfigDocument(recovery, doc));
+    assert(readConfigDocument(recovery, doc) == ConfigRead::Valid);
     assert(doc["wifi"]["ssid"].as<std::string>() == "old-config");
   }
   FakeFS::failRenameTo.clear();
@@ -103,10 +145,10 @@ int main() {
       "{\\"tls\\":{\\"handshakeTimeoutSeconds\\":6},\\"watchdog\\":{\\"timeout\\":10}}",
       "{\\"tls\\":{\\"handshakeTimeoutSeconds\\":60},\\"watchdog\\":{\\"timeout\\":64}}"}) {
     SPIFFS.files[CONFIG_PATH] = std::make_shared<std::string>(invalid);
-    assert(!readConfigDocument(CONFIG_PATH, doc));
+    assert(readConfigDocument(CONFIG_PATH, doc) == ConfigRead::Invalid);
   }
   SPIFFS.files[CONFIG_PATH] = std::make_shared<std::string>("{\\"wifi\\":{\\"ssid\\":\\"partial\\"},\\"webAuth\\":{\\"enabled\\":false},\\"reporting\\":{\\"reportHour\\":0}}");
-  assert(readConfigDocument(CONFIG_PATH, doc));
+  assert(readConfigDocument(CONFIG_PATH, doc) == ConfigRead::Valid);
   config.wifi.password = "SECRET_WIFI";
   config.bark.key = "SECRET_BARK";
   config.bark.url = "https://host/path?SECRET_URL";
@@ -180,7 +222,7 @@ int main() {
     assert(config.webAuth.enabled == migrate);
     assert(config.wifi.ssid == "preserved-wifi" && config.wifi.password == "preserved-wifi-password");
     assert(*SPIFFS.files.at("/sms.json") == "preserved-sms-history");
-    assert(readConfigDocument(CONFIG_PATH, doc));
+    assert(readConfigDocument(CONFIG_PATH, doc) == ConfigRead::Valid);
     assert(doc["webAuth"]["password"].as<String>() == config.webAuth.password);
   }
   std::cout << "Configuration write verification and recovery tests passed.\\n";

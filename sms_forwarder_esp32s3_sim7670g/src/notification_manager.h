@@ -26,6 +26,8 @@ public:
   
   static bool forwardSMS(const String& sender, const String& content, unsigned retryAttempt = 0, int smsId = 0, bool manual = false,
                          NotificationKind kind = NotificationKind::Sms, int32_t reportDate = 0);
+  static ForwardAdmission submitForward(const String& sender, const String& content, unsigned retryAttempt, int smsId, bool manual,
+                                        NotificationKind kind = NotificationKind::Sms, int32_t reportDate = 0);
   
 private:
   static bool ensureWorkerReady();

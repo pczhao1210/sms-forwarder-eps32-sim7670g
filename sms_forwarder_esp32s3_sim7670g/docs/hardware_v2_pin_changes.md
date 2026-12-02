@@ -1,8 +1,8 @@
 # Waveshare 2026/V2 硬件引脚变更说明 / Hardware V2 Pin Notes
 
-> 重点提示：本固件默认使用 V1 引脚定义。2026 年购买或收到的模块，请先检查背面丝印、摄像头型号或 Waveshare FAQ 中的版本说明；确认是 V2 后，请先替换本文列出的引脚再编译烧录。
+> 重点提示：本固件默认使用 V1 引脚定义。2026 年购买或收到的模块，请先检查背面丝印、摄像头型号或 Waveshare FAQ 中的版本说明；V1 无需修改。V2 需按该板修订的原理图核对，不要直接套用示例。
 >
-> Important: this firmware uses the V1 pin mapping by default. For modules purchased or received in 2026 or later, check the rear silkscreen, camera model, or Waveshare FAQ revision notes first. If the board is V2, update the pins listed below before building and flashing.
+> Important: this firmware uses the V1 pin mapping by default. For modules purchased or received in 2026 or later, check the rear silkscreen, camera model, or Waveshare FAQ revision notes first. Leave V1 unchanged. For V2, verify the exact revision’s schematic rather than copying the example pins.
 
 Waveshare FAQ 提示：如为 2026 年元旦后收到的模块，请使用示例程序 V2。新版本硬件与旧版本在部分外设引脚和摄像头方案上有差异，使用本项目时需要先确认板子版本。
 
@@ -22,41 +22,27 @@ V1 选择 `QSPI PSRAM`，V2 选择 `OPI PSRAM`，不要因为固件默认使用 
 
 Select `QSPI PSRAM` for V1 and `OPI PSRAM` for V2. The firmware's default V1 pin mapping does not make the PSRAM settings interchangeable. See the full [flashing settings table](../../README.md#firmware-flashing-settings).
 
-V1 的通用分区参考为 `16M Flash (3MB APP / 9.9MB FATFS)`，V2 为 `Custom`。但本项目依赖 SPIFFS，因此刷写本项目时两版均需使用工程自带的 [partitions.csv](../partitions.csv) 并选择 `Custom`；V2 还需修改下方的 I2C 引脚。
+V1 的通用分区参考为 `16M Flash (3MB APP / 9.9MB FATFS)`，V2 为 `Custom`。但本项目依赖 SPIFFS，因此刷写本项目时两版均需使用工程自带的 [partitions.csv](../partitions.csv) 并选择 `Custom`。
 
-The general partition reference is `16M Flash (3MB APP / 9.9MB FATFS)` for V1 and `Custom` for V2. This project uses SPIFFS, so both revisions must use the sketch's [partitions.csv](../partitions.csv) with `Custom` when flashing this firmware. V2 also requires the I2C pin changes below.
+The general partition reference is `16M Flash (3MB APP / 9.9MB FATFS)` for V1 and `Custom` for V2. This project uses SPIFFS, so both revisions must use the sketch's [partitions.csv](../partitions.csv) with `Custom` when flashing this firmware.
 
-## 本项目必须关注的修改 / Required Change For This Firmware
+## 迁移前核对引脚 / Check before porting
 
-当前固件默认仍按旧版 MAX17048 I2C 引脚定义：
+当前目标是 **V1**：MAX17048 的 SDA/SCL 在 GPIO **3/2**，SIM7670G 的 RESET/PWR_KEY 在 **15/16**；两者不冲突，不需要改引脚。
 
-The current firmware still defaults to the old MAX17048 I2C pin mapping:
+The **V1** map uses GPIO **3/2** for MAX17048 SDA/SCL and **15/16** for modem RESET/PWR_KEY. There is no overlap; no V1 changes are needed.
 
-| 文件 / File | 旧版默认 / Current default | V2 示例值 / V2 sample | 影响 / Impact |
-| --- | --- | --- | --- |
-| `src/battery_manager.h` | `I2C_SDA_PIN 3` | `I2C_SDA_PIN 15` | MAX17048 电池电量读取 / MAX17048 battery reading |
-| `src/battery_manager.h` | `I2C_SCL_PIN 2` | `I2C_SCL_PIN 16` | MAX17048 电池电量读取 / MAX17048 battery reading |
-| `src/sim7670g_manager.h` | `I2C_SDA_PIN 3` | `I2C_SDA_PIN 15` | 与全局引脚表保持一致 / Keep the global pin table consistent |
-| `src/sim7670g_manager.h` | `I2C_SCL_PIN 2` | `I2C_SCL_PIN 16` | 与全局引脚表保持一致 / Keep the global pin table consistent |
+V2 示例中的 **15/16 只是示例，不是通用替换值**。仅把 I2C 改到这两脚，会与固件当前的调制解调器控制脚冲突。先按实际 PCB 丝印及对应原理图逐项确认电量计 SDA/SCL、调制解调器 RESET/PWR_KEY 和 UART；摄像头的 I2C 示例并不能证明电量计接在同一总线上。未能确认时不要烧录修改后的映射。
 
-如果使用 V2 模块且电池电量始终读不到、`MAX17048未检测到`，请先把上述两个文件中的 I2C 引脚同步改为：
+**15/16 are example values, not a universal V2 assignment.** Changing only I2C would overlap the current modem controls. Check the fuel gauge SDA/SCL, modem RESET/PWR_KEY and UART together against the schematic for the exact PCB marking. A camera I2C example does not establish the fuel gauge wiring. Do not flash a guessed map.
 
-If you use a V2 module and the battery level cannot be read, or the log shows `MAX17048未检测到`, first change the I2C pins in both files to:
-
-```cpp
-#define I2C_SDA_PIN 15
-#define I2C_SCL_PIN 16
-```
-
-建议后续把硬件版本做成统一的编译开关，避免两个头文件重复维护 I2C 宏。
-
-A future improvement is to add a single compile-time hardware revision switch so the I2C macros are not duplicated in two headers.
+核对后仅修改该板实际不同的定义，保持 [battery_manager.h](../src/battery_manager.h) 和 [sim7670g_manager.h](../src/sim7670g_manager.h) 的 I2C 定义一致。Only change verified differences and keep the I2C definitions in those two headers consistent.
 
 ## V2 示例中确认仍一致的核心引脚 / Pins That Stay The Same In V2 Samples
 
-这些引脚与当前固件默认值一致，通常不需要为 V2 修改：
+这些示例的引脚与当前固件默认值一致，但不能代替对实板的核对：
 
-These pins match the current firmware defaults and usually do not need V2-specific changes:
+These examples match the current firmware defaults; they do not establish the pinout of another revision:
 
 | 功能 / Function | 当前固件 / Current firmware | V2 示例 / V2 sample | 来源 / Source |
 | --- | --- | --- | --- |
@@ -78,6 +64,6 @@ This firmware currently does not enable the LCD, camera, or the normal LED from 
 
 ## 验证建议 / Verification
 
-1. 修改 I2C 引脚后重新编译并烧录。/ Rebuild and flash the firmware after changing the I2C pins.
+1. 核对全部引脚无冲突后再编译烧录。/ Build and flash only after verifying the complete map.
 2. 开机日志应出现 MAX17048 初始化成功；如果仍失败，确认模块版本、排线/电池状态和是否使用了正确的 V2 示例引脚。/ The boot log should show successful MAX17048 initialization. If it still fails, verify the board revision, cable/battery state, and whether the correct V2 sample pins are used.
 3. SMS 收发核心路径依赖 SIM7670G UART `17/18`，V2 示例中该引脚未变；如果 AT 无响应，优先检查拨码开关、电源和串口接线/宏定义。/ SMS send/receive depends on SIM7670G UART `17/18`, which is unchanged in the V2 samples. If AT commands do not respond, first check DIP switches, power, wiring, and UART macros.

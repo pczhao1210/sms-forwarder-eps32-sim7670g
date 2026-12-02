@@ -171,7 +171,7 @@ void loop() {
   
   if (!reportsChecked || now - lastCheck > 60000) {
     reportsChecked = true;
-    cleanupLongSMSBuffers();
+    if (!modemAsyncJobRunning) cleanupLongSMSBuffers();
     memoryManager.optimizeMemory();
     
     struct tm timeinfo = {};

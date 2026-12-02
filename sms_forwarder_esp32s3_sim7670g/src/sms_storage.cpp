@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <limits.h>
 #include <string.h>
-#include <errno.h>
-#include <sys/stat.h>
 
 SMSStorage smsStorage;
 std::vector<SMSRecord> SMSStorage::smsRecords;
@@ -25,43 +23,6 @@ static size_t boundedSmsJsonCapacity(size_t fileSize) {
   if (capacity > SMS_JSON_CAPACITY) capacity = SMS_JSON_CAPACITY;
   return capacity;
 }
-
-// SPIFFS.exists() opens the file: a failed open is not proof of absence.
-static bool probeSmsFile(const char* path, bool& exists, size_t& size) {
-  const char* mount = SPIFFS.mountpoint();
-  if (!mount) return false;
-  char fullPath[64];
-  int length = snprintf(fullPath, sizeof(fullPath), "%s%s", mount, path);
-  if (length < 0 || static_cast<size_t>(length) >= sizeof(fullPath)) return false;
-  struct stat st;
-  exists = stat(fullPath, &st) == 0;
-  size = exists ? st.st_size : 0;
-  return exists || errno == ENOENT;
-}
-
-// ArduinoJson's syntax error alone cannot distinguish a bad token from a
-// read that stopped in the middle of that token. Track the physical EOF.
-struct SmsJsonReader {
-  File& file;
-  size_t remaining;
-  bool failed = false;
-
-  int read() {
-    if (!remaining) return -1;
-    int byte = file.read();
-    if (byte < 0) failed = true;
-    else --remaining;
-    return byte;
-  }
-
-  size_t readBytes(char* buffer, size_t length) {
-    length = std::min(length, remaining);
-    size_t count = file.read(reinterpret_cast<uint8_t*>(buffer), length);
-    remaining -= count;
-    if (count < length) failed = true;
-    return count;
-  }
-};
 
 static bool isSmsHistory(JsonArrayConst records) {
   if (records.isNull()) return false;
@@ -100,8 +61,12 @@ static size_t escapedJsonLength(const String& value) {
 
 static void writeJsonString(Print& file, const String& value) {
   file.print('"');
-  for (int i = 0; i < value.length(); i++) {
-    unsigned char c = static_cast<unsigned char>(value.charAt(i));
+  const auto* bytes = reinterpret_cast<const uint8_t*>(value.c_str());
+  size_t start = 0;
+  for (size_t i = 0; i < value.length(); i++) {
+    uint8_t c = bytes[i];
+    if (c >= 32 && c != '\\' && c != '"') continue;
+    if (i > start) file.write(bytes + start, i - start);
     switch (c) {
       case '\\': file.print("\\\\"); break;
       case '"': file.print("\\\""); break;
@@ -111,16 +76,14 @@ static void writeJsonString(Print& file, const String& value) {
       case '\b': file.print("\\b"); break;
       case '\f': file.print("\\f"); break;
       default:
-        if (c < 32) {
-          char escaped[7];
-          snprintf(escaped, sizeof(escaped), "\\u%04x", c);
-          file.print(escaped);
-        } else {
-          file.print(static_cast<char>(c));
-        }
+        char escaped[7];
+        snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+        file.print(escaped);
         break;
     }
+    start = i + 1;
   }
+  if (start < value.length()) file.write(bytes + start, value.length() - start);
   file.print('"');
 }
 
@@ -276,7 +239,8 @@ bool SMSStorage::isSuccessStatus(const String& status) {
 }
 
 bool SMSStorage::isTerminalStatus(const String& status) {
-  return isSuccessStatus(status) || status == SMSStatus::INVALID ||
+  // Legacy forwarded:false and already migrated "received" are history, not an outbox.
+  return isSuccessStatus(status) || status == SMSStatus::RECEIVED || status == SMSStatus::INVALID ||
          status == SMSStatus::FILTERED || status == SMSStatus::RETRY_EXHAUSTED;
 }
 
@@ -294,14 +258,14 @@ bool SMSStorage::loadFromFile() {
   for (const char* path : paths) {
     bool exists;
     size_t size;
-    if (!probeSmsFile(path, exists, size)) return false;
+    if (!probeSpiffsFile(path, exists, size)) return false;
     if (!exists) continue;
     found = true;
     if (path == SMS_FILE_PATH) primaryExists = true;
     File file = SPIFFS.open(path, "r");
     if (!file || file.size() != size) return false;
     DynamicJsonDocument doc(boundedSmsJsonCapacity(size));
-    SmsJsonReader reader{file, size};
+    CheckedJsonReader reader{file, size};
     DeserializationError error = deserializeJson(doc, reader);
     file.close();
     if (reader.failed || error == DeserializationError::NoMemory || doc.overflowed()) return false;
@@ -311,7 +275,7 @@ bool SMSStorage::loadFromFile() {
       if (primaryExists) {
         bool quarantined;
         size_t ignored;
-        if (!probeSmsFile(SMS_CORRUPT_FILE_PATH, quarantined, ignored)) return false;
+        if (!probeSpiffsFile(SMS_CORRUPT_FILE_PATH, quarantined, ignored)) return false;
         if (quarantined) {
           if (!SPIFFS.remove(SMS_FILE_PATH)) return false;
         } else if (!SPIFFS.rename(SMS_FILE_PATH, SMS_CORRUPT_FILE_PATH)) {
@@ -402,7 +366,7 @@ bool SMSStorage::saveToFile() {
 
   bool hadExisting;
   size_t ignored;
-  if (!probeSmsFile(SMS_FILE_PATH, hadExisting, ignored)) {
+  if (!probeSpiffsFile(SMS_FILE_PATH, hadExisting, ignored)) {
     SPIFFS.remove(SMS_TMP_FILE_PATH);
     return false;
   }

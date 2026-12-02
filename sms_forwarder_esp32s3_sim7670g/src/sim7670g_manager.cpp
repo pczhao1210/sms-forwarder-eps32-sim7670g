@@ -14,58 +14,9 @@
 #include "freertos/task.h"
 // 短信处理函数在sms_handler.cpp中定义
 
-// 短信读取状态变量
-bool waitingForSMSRead = false;
-int currentSMSIndex = 0;
-String smsReadBuffer = "";
 static bool manualATInProgress = false;
-
-// CMGL超时处理变量
-unsigned long cmglStartTime = 0;
-const unsigned long CMGL_TIMEOUT = 5000; // 5秒超时
-bool cmglReceiving = false;
-const int MAX_SMS_BUFFER_SIZE = 10240;
-static const int MAX_PENDING_SMS_INDEXES = 10;
-static const int MAX_PENDING_SMS_DELETES = 256;
-
-// 手动查询独立状态
-bool manualCMGLMode = false;
-String manualCMGLBuffer = "";
-unsigned long manualCMGLStartTime = 0;
-bool manualCMGLReceiving = false;
-
-// 手动CMGR轮询状态
-bool manualCMGRMode = false;
-int totalSMSCount = 0;
-int currentCMGRIndex = 0;
-int foundSMSCount = 0;
-int maxSMSIndex = 50; // CPMS capacity; scan 0..capacity to cover zero- and one-based stores.
-
-// 短信合并处理变量
-bool pendingSMSProcessing = false;
-unsigned long firstSMSTime = 0;
-const unsigned long SMS_MERGE_DELAY = 5000; // 5秒延迟
-int pendingSMSIndexes[MAX_PENDING_SMS_INDEXES]; // 待处理的短信索引数组
-int pendingSMSCount = 0; // 待处理短信数量
-static bool pendingSMSFullScanRequested = false;
-static bool initialSMSScanRequested = false;
-static int pendingSMSDeleteIndexes[MAX_PENDING_SMS_DELETES];
-static int pendingSMSDeleteCount = 0;
-static bool waitingForSMSDeleteResponse = false;
-static int currentSMSDeleteIndex = -1;
-static unsigned long smsReadStartedMs = 0;
-static unsigned long smsDeleteStartedMs = 0;
-static unsigned long smsDeleteRetryAt = 0;
-static bool smsDeleteBackoff = false;
-static unsigned long lastSMSFullScanMs = 0;
-static bool hasScannedSMS = false;
-static bool waitingForSMSStorageCount = false;
 static bool simResetRequested = false;
-
-// CMT PDU处理变量
-static int expectedPDULenChars = 0;  // PDU字符串长度（字符数 = bytes*2）
-static bool awaitingCmtPdu = false;
-static unsigned long cmtPduStartedMs = 0;
+static const int MAX_SMS_BUFFER_SIZE = 10240;
 
 // 系统状态管理
 SystemStatusManager systemStatus;
@@ -130,8 +81,6 @@ static void resetNetworkConfigQueue();
 static void enqueueNetworkConfigCommand(const String& command);
 static bool sendNextNetworkConfigCommand();
 static bool resendCurrentNetworkConfigCommand();
-static bool readNextPendingSMS();
-static bool sendNextSMSDelete();
 static String hexByte(uint8_t value);
 static bool appendUtf16BeHexFromUtf8(const String& text, String& outputHex);
 static String encodeSmsAddressSemiOctets(const String& phoneNumber, String& digitsOut, bool& internationalOut);
@@ -158,15 +107,8 @@ static uint32_t allocateModemAsyncJobId() {
   return id;
 }
 
-static void requestPendingSMSFullScan(int smsIndex) {
-  pendingSMSFullScanRequested = true;
-  LOGW("SMS", "sms_pending_overflow", String(smsIndex).c_str(), String(MAX_PENDING_SMS_INDEXES).c_str());
-}
-
 static bool hasActiveModemTransaction() {
-  return waitingForResponse || waitingForSMSRead || manualCMGLMode || manualCMGRMode ||
-         manualATInProgress || cmglReceiving || awaitingCmtPdu || manualCMGLReceiving ||
-         smsSending || waitingForSMSDeleteResponse || waitingForSMSStorageCount;
+  return waitingForResponse || manualATInProgress || smsSending || smsInboxBusy();
 }
 
 static bool isModemBusyForStatus() {
@@ -274,7 +216,7 @@ void changeState(SimState newState) {
   String stateNames[] = {"IDLE", "POWER_ON", "WAIT_BOOT", "WAIT_AT_OK", "INIT_CMDS", "CONFIG_APN", "READY"};
   LOGD("STATE", "sim_state_change", stateNames[simState].c_str(), stateNames[newState].c_str());
   if (newState == SIM_STATE_READY && simState != SIM_STATE_READY) {
-    initialSMSScanRequested = true;
+    requestSMSFullScan();
   }
   simState = newState;
   stateStartMs = millis();
@@ -351,122 +293,6 @@ static String currentNetworkConfigCommand() {
   return networkConfigCmds[networkConfigCmdIndex - 1];
 }
 
-static bool isLikelyPduPayloadLine(const String& line) {
-  if (line.length() < 32 || (line.length() % 2) != 0) return false;
-  for (int charIndex = 0; charIndex < line.length(); charIndex++) {
-    char value = line.charAt(charIndex);
-    bool hex = (value >= '0' && value <= '9') ||
-               (value >= 'A' && value <= 'F') ||
-               (value >= 'a' && value <= 'f');
-    if (!hex) return false;
-  }
-  return true;
-}
-
-static bool processSmsUrc(const String& line) {
-  if (line.startsWith("+CMTI:")) {
-    LOGI("SMS_NOTIFY", "sms_notify", line.c_str());
-    int comma = line.lastIndexOf(',');
-    String indexStr = comma >= 0 ? line.substring(comma + 1) : String();
-    indexStr.trim();
-    int smsIndex = -1;
-    if (!parseNonNegativeIntInput(indexStr.c_str(), indexStr.length(), smsIndex)) {
-      LOGW("SMS_NOTIFY", "sms_invalid_index");
-      requestSMSFullScan();
-      return true;
-    }
-    if (simState != SIM_STATE_READY) {
-      requestSMSFullScan();
-      return true;
-    }
-    for (int index = 0; index < pendingSMSCount; index++) {
-      if (pendingSMSIndexes[index] == smsIndex) return true;
-    }
-    bool firstPending = pendingSMSCount == 0;
-    if (pendingSMSCount < MAX_PENDING_SMS_INDEXES) {
-      pendingSMSIndexes[pendingSMSCount++] = smsIndex;
-      LOGI("SMS", firstPending ? "sms_first_notify_wait" : "sms_pending_add", String(smsIndex).c_str());
-    } else {
-      requestPendingSMSFullScan(smsIndex);
-    }
-    if (firstPending && !waitingForSMSRead && !waitingForSMSDeleteResponse) {
-      pendingSMSProcessing = true;
-      firstSMSTime = millis();
-    }
-    return true;
-  }
-  if (line.startsWith("+CMT:")) {
-    int comma = line.lastIndexOf(',');
-    int length = comma >= 0 ? line.substring(comma + 1).toInt() : 0;
-    expectedPDULenChars = length > 0 && length <= 176 ? length * 2 : 0;
-    awaitingCmtPdu = expectedPDULenChars > 0;
-    cmtPduStartedMs = millis();
-    return true;
-  }
-  if (awaitingCmtPdu && isLikelyPduPayloadLine(line)) {
-    awaitingCmtPdu = false;
-    extern bool validatePduLength(const String& pduHex, int tpduLength);
-    if (validatePduLength(line, expectedPDULenChars / 2)) {
-      extern void storePendingCMTSMS(const String& pduHex);
-      storePendingCMTSMS(line);
-      if (!pendingSMSProcessing) {
-        pendingSMSProcessing = true;
-        firstSMSTime = millis();
-      }
-    } else {
-      requestSMSFullScan();
-    }
-    expectedPDULenChars = 0;
-    return true;
-  }
-  if (awaitingCmtPdu) {
-    awaitingCmtPdu = false;
-    expectedPDULenChars = 0;
-    requestSMSFullScan();
-  }
-  return false;
-}
-
-static void finishSMSListRead(bool manual, bool success) {
-  String response = manual ? manualCMGLBuffer : smsReadBuffer;
-  if (manual) {
-    manualCMGLMode = false;
-    manualCMGLReceiving = false;
-    manualCMGLBuffer = "";
-  } else {
-    waitingForSMSRead = false;
-    cmglReceiving = false;
-    smsReadBuffer = "";
-  }
-  if (success) {
-    extern void processCMGLResponse(const String& response);
-    processCMGLResponse(response);
-  } else {
-    requestSMSFullScan();
-  }
-}
-
-static void finishSMSRead(bool success) {
-  waitingForSMSRead = false;
-  String response = smsReadBuffer;
-  smsReadBuffer = "";
-  if (success && response.indexOf("+CMGR:") >= 0) {
-    foundSMSCount++;
-    handleRawSMSData(response, currentSMSIndex);
-  } else if (!manualCMGRMode) {
-    requestSMSFullScan();
-  }
-  if (manualCMGRMode) {
-    currentCMGRIndex++;
-    if (foundSMSCount >= totalSMSCount || currentCMGRIndex > maxSMSIndex) {
-      manualCMGRMode = false;
-      finishMultipartScan();
-    } else {
-      readSMSByIndex(currentCMGRIndex);
-    }
-  }
-}
-
 void processLine(String line) {
   line.trim();
   if (line.length() == 0) return;
@@ -479,218 +305,10 @@ void processLine(String line) {
     lineForLog += "]";
   }
   logManager.addLog(LOG_DEBUG, "AT_RX", lineForLog);
-  if (processSmsUrc(line)) return;
-  AtResult terminal = classifyAtResult(line.c_str());
+  if (processSmsUrc(line) || processSmsInboxResponse(line)) return;
 
-  if (waitingForSMSDeleteResponse && terminal != AtResult::Pending) {
-    int deletedIndex = currentSMSDeleteIndex;
-    waitingForSMSDeleteResponse = false;
-    currentSMSDeleteIndex = -1;
-    if (line != "OK") {
-      logManager.addLog(LOG_WARN, "SMS_DEL", "Delete failed for index " + String(deletedIndex) + ": " + line);
-      queueSMSDelete(deletedIndex);
-      smsDeleteRetryAt = millisDeadlineAfter(millis(), 10000UL);
-      smsDeleteBackoff = true;
-    }
-    return;
-  }
-  
-  // 处理短信读取响应
-  if (waitingForSMSRead) {
-    if (terminal == AtResult::Pending && line.startsWith("+") &&
-      !line.startsWith("+CMGR:") && !line.startsWith("+CMGL:")) return;
-    // 防止缓冲区溢出
-    if (smsReadBuffer.length() + line.length() + 1 < MAX_SMS_BUFFER_SIZE) {
-      smsReadBuffer += line + "\n";
-    } else {
-      LOGE("SMS_BUFFER", "sms_buffer_overflow");
-      waitingForSMSRead = false;
-      manualCMGRMode = false;
-      cmglReceiving = false;
-      requestSMSFullScan();
-      simResetRequested = true;
-      smsReadBuffer = "";
-      return;
-    }
-    
-    if (currentSMSIndex == -1) {
-      // CMGL模式：使用超时机制
-      if (terminal != AtResult::Pending) {
-        finishSMSListRead(false, terminal == AtResult::Ok);
-        return;
-      }
-      if (line.startsWith("+CMGL:")) {
-        if (!cmglReceiving) {
-          cmglReceiving = true;
-          LOGD("SMS_CMGL", "sms_cmgl_receive_start");
-        }
-        cmglStartTime = millis(); // 重置计时器
-        LOGD("SMS_CMGL", "sms_cmgl_line", line.c_str());
-      } else if (cmglReceiving && !line.isEmpty() && line != "OK") {
-        // 短信内容行或其他CMGL相关数据
-        cmglStartTime = millis(); // 重置计时器
-        LOGD("SMS_CMGL", "sms_cmgl_content", line.c_str());
-      }
-      return; // 重要：防止继续处理其他逻辑
-    } else if (currentSMSIndex == -2) {
-      // CMT模式：直接短信内容
-      if (!line.isEmpty() && !line.startsWith("+") && !line.equals("OK")) {
-        smsReadBuffer += line + "\n";
-        
-        // 处理完整的CMT短信，但不立即处理，等待5秒合并
-        waitingForSMSRead = false;
-        extern void storePendingCMTSMS(const String& cmtData);
-        storePendingCMTSMS(smsReadBuffer);
-        smsReadBuffer = "";
-      }
-      return;
-    } else if (terminal != AtResult::Pending) {
-      finishSMSRead(terminal == AtResult::Ok);
-    }
-    return;
-  }
-  
-  // 处理手动CMGL查询
-  if (manualCMGLMode) {
-    if (manualCMGLBuffer.length() + line.length() + 1 >= MAX_SMS_BUFFER_SIZE) {
-      LOGE("SMS_MANUAL", "sms_cmgl_manual_buffer_overflow", String(MAX_SMS_BUFFER_SIZE).c_str());
-      finishSMSListRead(true, false);
-      simResetRequested = true;
-      return;
-    }
-
-    manualCMGLBuffer += line + "\n";
-    if (terminal != AtResult::Pending) {
-      finishSMSListRead(true, terminal == AtResult::Ok);
-      return;
-    }
-    
-    if (line.startsWith("+CMGL:")) {
-      if (!manualCMGLReceiving) {
-        manualCMGLReceiving = true;
-        LOGD("SMS_MANUAL", "sms_cmgl_manual_start");
-      }
-      manualCMGLStartTime = millis();
-    } else if (manualCMGLReceiving && !line.isEmpty() && line != "OK") {
-      manualCMGLStartTime = millis();
-    }
-    return;
-  }
-  
-  // 处理短信列表查询响应（只在非CMGL等待模式下）
-  if (line.startsWith("+CMGL:") && !waitingForSMSRead && !manualCMGLMode) {
-    LOGI("SMS_LIST", "sms_list_found", line.c_str());
-    
-    // 解析索引并读取短信
-    int commaPos = line.indexOf(',');
-    if (commaPos > 0) {
-      String indexStr = line.substring(6, commaPos);
-      indexStr.trim();
-      int smsIndex = -1;
-      if (parseNonNegativeIntInput(indexStr.c_str(), indexStr.length(), smsIndex)) {
-        LOGI("SMS_PROCESS", "sms_process_index", String(smsIndex).c_str());
-        readSMSByIndex(smsIndex);
-      } else {
-        LOGW("SMS_LIST", "sms_invalid_index");
-        requestSMSFullScan();
-      }
-    }
-    return;
-  }
-  
-  // 处理CMT PDU第二行（纯hex数据）
-  if (awaitingCmtPdu) {
-    String pduLine = line;
-    pduLine.trim();
-
-    if (!isLikelyPduPayloadLine(pduLine)) {
-      LOGW("CMT_PARSE", "cmt_pdu_length_fail", String(expectedPDULenChars / 2).c_str(), String(pduLine.length()).c_str());
-      if (line == "OK" || line == "ERROR" || line.startsWith("+CME ERROR") || line.startsWith("+CMS ERROR")) {
-        expectedPDULenChars = 0;
-        awaitingCmtPdu = false;
-        return;
-      }
-    } else {
-      awaitingCmtPdu = false; // 取到PDU第二行才清掉等待状态
-    
-      // 使用新的PDU长度验证函数
-      extern bool validatePduLength(const String &pduHex, int tpduLength);
-      int tpduLength = expectedPDULenChars / 2; // 转换为字节数
-      if (expectedPDULenChars > 0 && !validatePduLength(pduLine, tpduLength)) {
-        LOGW("CMT_PARSE", "cmt_pdu_length_fail", String(tpduLength).c_str(), String(pduLine.length()).c_str());
-        // 仍然处理数据，但记录警告
-      }
-    
-      // 存进待处理队列（只存纯HEX，不带+CMT行）
-      extern void storePendingCMTSMS(const String &pduHex);
-      storePendingCMTSMS(pduLine);
-      LOGD("SMS_CMT", "sms_cmt_store_pending", String(pendingSMSCount + 1).c_str());
-      return;
-    }
-  }
-  
-  // 处理直接短信内容通知
-  if (line.startsWith("+CMT:")) {
-    LOGI("SMS_CMT", "sms_cmt_direct", line.c_str());
-    
-    if (simState != SIM_STATE_READY) {
-      LOGW("SMS", "sms_sim_not_ready_skip");
-      return;
-    }
-    
-    // 解析 <length>，计算期望的字符数
-    int commaPos = line.lastIndexOf(',');
-    if (commaPos > 0) {
-      String lengthStr = line.substring(commaPos + 1);
-      lengthStr.trim();
-      int lengthBytes = lengthStr.toInt();
-      expectedPDULenChars = lengthBytes * 2;
-      awaitingCmtPdu = true;
-      LOGD("CMT_PARSE", "cmt_length_parse", String(lengthBytes).c_str());
-    } else {
-      // 尝试从简化格式解析: +CMT: "",152
-      int spacePos = line.lastIndexOf(' ');
-      if (spacePos > 0) {
-        String lengthStr = line.substring(spacePos + 1);
-        lengthStr.trim();
-        int lengthBytes = lengthStr.toInt();
-        if (lengthBytes > 0) {
-          expectedPDULenChars = lengthBytes * 2;
-          awaitingCmtPdu = true;
-          LOGD("CMT_PARSE", "cmt_length_parse_simple", String(lengthBytes).c_str());
-        } else {
-          expectedPDULenChars = 0;
-          awaitingCmtPdu = false;
-        }
-      } else {
-        expectedPDULenChars = 0;
-        awaitingCmtPdu = false;
-      }
-    }
-    
-    // CMT的第一行不存，只记录等待状态
-    if (!pendingSMSProcessing) {
-      LOGI("SMS", "sms_cmt_first_wait");
-      pendingSMSProcessing = true;
-      firstSMSTime = millis();
-    }
-    return;
-  }
-  
   // 处理OK响应
   if (line == "OK") {
-    if (waitingForSMSStorageCount) {
-      waitingForSMSStorageCount = false;
-      waitingForResponse = false;
-      if (totalSMSCount > 0) {
-        manualCMGRMode = true;
-        currentCMGRIndex = 0;
-        foundSMSCount = 0;
-        LOGI("SMS_MANUAL", "sms_manual_cmgr_start", String(maxSMSIndex).c_str());
-        readSMSByIndex(currentCMGRIndex);
-      }
-      return;
-    }
     if (!waitingForResponse) return;
     if (config.debug.atCommandEcho) {
       Serial.println("[OK_RESPONSE] State=" + String(simState) + ", waitingForResponse=" + String(waitingForResponse));
@@ -705,6 +323,7 @@ void processLine(String line) {
       }
       changeState(SIM_STATE_INIT_CMDS);
     } else if (simState == SIM_STATE_INIT_CMDS) {
+      noteSmsInitCommand(initCmds[initCmdIndex]);
       LOGD("INIT_OK", "init_cmd_ok", initCmds[initCmdIndex]);
       initCmdIndex++;
       if (config.debug.atCommandEcho) {
@@ -729,10 +348,6 @@ void processLine(String line) {
   
   // 处理ERROR响应
   if (line == "ERROR" || line.startsWith("+CME ERROR") || line.startsWith("+CMS ERROR")) {
-    if (waitingForSMSStorageCount) {
-      waitingForSMSStorageCount = false;
-      requestSMSFullScan();
-    }
     if (line.indexOf("Last PDN disconnection not allowed") >= 0 &&
         config.network.dataPolicy == DATA_POLICY_ALWAYS_OFF) {
       LOGW("NET_CFG", "net_cfg_ignore_cgact", line.c_str());
@@ -809,28 +424,6 @@ void processLine(String line) {
     }
   }
   
-  // 处理CPMS响应（手动查询模式）
-  if (waitingForSMSStorageCount && line.startsWith("+CPMS:")) {
-    // 解析 +CPMS: "SM",12,50,"SM",12,50,"SM",12,50
-    int firstComma = line.indexOf(',');
-    int secondComma = line.indexOf(',', firstComma + 1);
-    
-    if (firstComma > 0 && secondComma > 0) {
-      totalSMSCount = line.substring(firstComma + 1, secondComma).toInt();
-      
-      // 获取最大容量
-      int thirdComma = line.indexOf(',', secondComma + 1);
-      if (thirdComma > 0) {
-        maxSMSIndex = line.substring(secondComma + 1, thirdComma).toInt();
-      }
-      
-      LOGI("SMS_MANUAL", "sms_manual_count", String(totalSMSCount).c_str(), String(maxSMSIndex).c_str());
-      
-      if (maxSMSIndex < 1 || maxSMSIndex > 256) maxSMSIndex = 256;
-    }
-    return;
-  }
-  
 
 }
 
@@ -864,8 +457,7 @@ void initSIM7670G() {
   pinMode(SIM7670G_RESET_PIN, OUTPUT);
 
   rxBuffer.reserve(512);
-  smsReadBuffer.reserve(1024);
-  manualCMGLBuffer.reserve(1024);
+  resetSmsInbox();
   
   sim7670g.begin(115200, SERIAL_8N1, SIM7670G_RX_PIN, SIM7670G_TX_PIN);
   sim7670g.setTimeout(120);
@@ -885,34 +477,18 @@ void initSIM7670G() {
 
 void simTask() {
   unsigned long tick = millis();
-  bool readExpired = waitingForSMSRead && currentSMSIndex >= 0 &&
-                     millisElapsed(tick, smsReadStartedMs, 10000UL);
-  bool deleteExpired = waitingForSMSDeleteResponse && millisElapsed(tick, smsDeleteStartedMs, 10000UL);
   bool commandExpired = simState == SIM_STATE_READY && waitingForResponse &&
                         millisElapsed(tick, cmdSendMs, 10000UL);
-  if (readExpired || deleteExpired || commandExpired) {
+  if (smsInboxTimedOut() || commandExpired) {
     logManager.addLog(LOG_WARN, "SMS", "Modem transaction timed out; reinitializing");
-    waitingForSMSRead = false;
-    waitingForSMSDeleteResponse = false;
-    waitingForSMSStorageCount = false;
     waitingForResponse = false;
-    manualCMGRMode = false;
     simResetRequested = true;
-  }
-  if (awaitingCmtPdu && millisElapsed(tick, cmtPduStartedMs, 5000UL)) {
-    awaitingCmtPdu = false;
-    expectedPDULenChars = 0;
-    requestSMSFullScan();
   }
   if (simResetRequested && !hasActiveModemTransaction()) {
     simResetRequested = false;
     initCmdIndex = 0;
     cmdRetryCount = 0;
     atRetryCount = 0;
-    pendingSMSCount = 0;
-    pendingSMSDeleteCount = 0;
-    currentSMSDeleteIndex = -1;
-    smsReadBuffer = "";
     rxBuffer = "";
     resetNetworkConfigQueue();
     networkManager.initNetwork();
@@ -1012,7 +588,6 @@ void simTask() {
       // 模块就绪，更新系统状态
       {
         static unsigned long lastStatusUpdate = 0;
-        static unsigned long lastSMSCheck = 0;
         uint32_t now = millis();
         
         if (millisElapsed(now, lastStatusUpdate, 30000UL)) { // 30秒更新一次
@@ -1020,56 +595,7 @@ void simTask() {
           lastStatusUpdate = now;
         }
         
-        // 定期检查短信通知配置
-        if (millisElapsed(now, lastSMSCheck, 30000UL)) { // 30秒检查一次
-          checkSMSNotificationConfig();
-          lastSMSCheck = now;
-        }
-        
-        // 检查CMGL超时
-        if (waitingForSMSRead && currentSMSIndex == -1 &&
-            millisElapsed(now, cmglStartTime, CMGL_TIMEOUT)) {
-          LOGI("SMS_CMGL", "sms_cmgl_timeout_process");
-          finishSMSListRead(false, false);
-          simResetRequested = true;
-        }
-        
-        // 检查手动CMGL超时
-        if (manualCMGLMode &&
-            millisElapsed(now, manualCMGLStartTime, CMGL_TIMEOUT)) {
-          LOGI("SMS_MANUAL", "sms_cmgl_manual_timeout");
-          finishSMSListRead(true, false);
-          simResetRequested = true;
-        }
-        
-        // 检查是否需要处理待处理的短信
-        if (simResetRequested) break;
-        if (pendingSMSProcessing && millisElapsed(now, firstSMSTime, SMS_MERGE_DELAY)) {
-          LOGI("SMS", "sms_merge_timeout_process");
-          pendingSMSProcessing = false;
-          
-          // 处理CMT短信
-          extern void processPendingCMTSMS();
-          processPendingCMTSMS();
-        }
-
-        if (!pendingSMSProcessing && !isModemBusyForStatus()) {
-          if (sendNextSMSDelete()) {
-            break;
-          }
-          if (readNextPendingSMS()) {
-            break;
-          }
-          if (initialSMSScanRequested || (pendingSMSFullScanRequested &&
-              (!hasScannedSMS || millisElapsed(now, lastSMSFullScanMs, 60000UL)))) {
-            pendingSMSFullScanRequested = false;
-            initialSMSScanRequested = false;
-            lastSMSFullScanMs = now;
-            hasScannedSMS = true;
-            LOGW("SMS", "sms_pending_full_scan");
-            checkAllSMS();
-          }
-        }
+        serviceSmsInbox();
       }
       break;
       
@@ -1173,31 +699,6 @@ String getATCommandDescription(const String& command) {
 void resetSIMCheck() {
   LOGI("SIM", "sim_reset_check");
   simResetRequested = true;
-}
-
-// 检查短信通知配置
-void checkSMSNotificationConfig() {
-  if (simState != SIM_STATE_READY) return;
-  if (isModemBusyForStatus()) return;
-  
-  LOGD("SMS_CFG", "sms_cfg_check");
-  sendAT("AT+CNMI?");
-}
-
-// 手动查询所有短信
-void checkAllSMS() {
-  if (simState != SIM_STATE_READY || isModemBusyForStatus()) return;
-  
-  LOGI("SMS_MANUAL", "sms_manual_check_start");
-  
-  // 使用CPMS查询短信数量
-  waitingForSMSStorageCount = true;
-  totalSMSCount = 0;
-  sendAT("AT+CPMS?");
-}
-
-void requestSMSFullScan() {
-  pendingSMSFullScanRequested = true;
 }
 
 ModemAsyncSubmitStatus queueAsyncATCommand(const String& command, uint32_t& jobIdOut) {
@@ -1385,6 +886,8 @@ void processModemAsyncJobs() {
     return;
   }
 
+  // An arbitrary console command can change CPMS, overwrite slots or disable indications.
+  if (jobType == MODEM_ASYNC_JOB_AT) invalidateSmsInboxContext();
   modemAsyncWorkerJobType = jobType;
   modemAsyncWorkerActive = true;
   unlockModemAsyncJobs();
@@ -1486,74 +989,6 @@ void sendNetworkConfig() {
 }
 
 // 网络测试已移动到系统状态管理器
-
-static bool readNextPendingSMS() {
-  if (pendingSMSCount <= 0 || isModemBusyForStatus()) return false;
-
-  int smsIndex = pendingSMSIndexes[0];
-  for (int index = 1; index < pendingSMSCount; index++) {
-    pendingSMSIndexes[index - 1] = pendingSMSIndexes[index];
-  }
-  pendingSMSCount--;
-  readSMSByIndex(smsIndex);
-  return true;
-}
-
-void queueSMSDelete(int index) {
-  if (index < 0 || (waitingForSMSDeleteResponse && index == currentSMSDeleteIndex)) return;
-
-  for (int queueIndex = 0; queueIndex < pendingSMSDeleteCount; queueIndex++) {
-    if (pendingSMSDeleteIndexes[queueIndex] == index) return;
-  }
-  if (pendingSMSDeleteCount >= MAX_PENDING_SMS_DELETES) {
-    logManager.addLog(LOG_ERROR, "SMS_DEL", "Delete queue full for index " + String(index));
-    return;
-  }
-  pendingSMSDeleteIndexes[pendingSMSDeleteCount++] = index;
-}
-
-static bool sendNextSMSDelete() {
-  if (pendingSMSDeleteCount <= 0 || isModemBusyForStatus()) return false;
-  if (smsDeleteBackoff && !millisDeadlineReached(millis(), smsDeleteRetryAt)) return false;
-  smsDeleteBackoff = false;
-
-  currentSMSDeleteIndex = pendingSMSDeleteIndexes[0];
-  for (int index = 1; index < pendingSMSDeleteCount; index++) {
-    pendingSMSDeleteIndexes[index - 1] = pendingSMSDeleteIndexes[index];
-  }
-  pendingSMSDeleteCount--;
-
-  String command = "AT+CMGD=" + String(currentSMSDeleteIndex);
-  LOGD("SMS_DEL", "sms_delete", String(currentSMSDeleteIndex).c_str());
-  if (config.debug.atCommandEcho) {
-    logManager.addLog(LOG_DEBUG, "AT_TX", command);
-  }
-  sim7670g.println(command);
-  sim7670g.flush();
-  waitingForSMSDeleteResponse = true;
-  smsDeleteStartedMs = millis();
-  return true;
-}
-
-// 读取指定索引的短信
-void readSMSByIndex(int index) {
-  LOGI("SMS_READ", "sms_read_start", String(index).c_str());
-  
-  // 使用非阻塞方式发送读取指令
-  String readCmd = "AT+CMGR=" + String(index);
-  if (config.debug.atCommandEcho) {
-    logManager.addLog(LOG_DEBUG, "AT_TX", readCmd);
-  }
-  
-  sim7670g.println(readCmd);
-  sim7670g.flush();
-  
-  // 设置等待短信读取响应的标志
-  waitingForSMSRead = true;
-  smsReadStartedMs = millis();
-  currentSMSIndex = index;
-  smsReadBuffer = "";
-}
 
 static String hexByte(uint8_t value) {
   char buffer[3];

@@ -1,17 +1,6 @@
 #include <cassert>
 #include <iostream>
-#include <sys/stat.h>
-#include "SPIFFS.h"
-
-static int fakeSpiffsStat(const char* path, struct stat* st) {
-  std::string name(path);
-  assert(name.rfind("/spiffs/", 0) == 0);
-  auto entry = SPIFFS.files.find(name.substr(7));
-  if (entry == SPIFFS.files.end()) { errno = ENOENT; return -1; }
-  st->st_size = entry->second->size();
-  return 0;
-}
-#define stat(path, st) fakeSpiffsStat(path, st)
+#include "support/spiffs_stat.h"
 #include "../sms_forwarder_esp32s3_sim7670g/src/sms_storage.cpp"
 #undef stat
 
@@ -26,6 +15,42 @@ static void reset() {
 }
 
 int main() {
+  // Long UTF-8/ordinary runs are single writes; embedded NUL, controls and quotes retain exact JSON escaping.
+  struct Capture : Print {
+    std::string bytes;
+    std::vector<size_t> runs;
+    size_t write(uint8_t byte) override { bytes.push_back(byte); return 1; }
+    size_t write(const uint8_t* data, size_t n) override {
+      bytes.append(reinterpret_cast<const char*>(data), n); runs.push_back(n); return n;
+    }
+  } capture;
+  String plain(4096, 'a'); plain += "中é";
+  String text = plain; text.append("\0\x01\b\f\n\r\t\"\\", 9); text += plain;
+  writeJsonString(capture, text);
+  assert(capture.bytes == "\"" + plain + "\\u0000\\u0001\\b\\f\\n\\r\\t\\\"\\\\" + plain + "\"");
+  assert(capture.bytes.size() == escapedJsonLength(text));
+  assert(std::count(capture.runs.begin(), capture.runs.end(), plain.size()) == 2);
+  reset();
+  FakeFS::writeRemaining = 128; // short write in the middle of an ordinary run
+  assert(!smsStorage.saveSMS("x", plain, "1", SMSStatus::PENDING_FORWARD));
+  assert(!SPIFFS.exists("/sms.json") && smsStorage.getSMSCount() == 0);
+
+  for (bool alreadyMigrated : {false, true}) {
+    reset();
+    std::string file = "{\"sms\":[";
+    for (int id = 1; id <= 50; ++id) {
+      if (id > 1) file += ',';
+      file += "{\"id\":" + std::to_string(id) + ",\"sender\":\"s\",\"content\":\"msg\",";
+      file += alreadyMigrated ? "\"status\":\"received\"}" : "\"forwarded\":false}";
+    }
+    SPIFFS.files["/sms.json"] = std::make_shared<std::string>(file + "]}");
+    assert(smsStorage.init() && smsStorage.getSMSCount() == 50);
+    assert(SMSStorage::canManualForward(smsStorage.getSMSById(1).status));
+    assert(!SMSStorage::isSuccessStatus(smsStorage.getSMSById(1).status));
+    assert(smsStorage.saveSMS("s", "new", "1", SMSStatus::PENDING_FORWARD) == 51);
+    assert(smsStorage.init() && smsStorage.getSMSCount() == 50);
+    assert(!smsStorage.getSMSById(1).id && smsStorage.getSMSById(2).id == 2);
+  }
   reset();
   for (int index = 1; index <= MAX_SMS_COUNT; index++) {
     assert(smsStorage.saveSMS("sender", "pending", "123", SMSStatus::PENDING_FORWARD) == index);

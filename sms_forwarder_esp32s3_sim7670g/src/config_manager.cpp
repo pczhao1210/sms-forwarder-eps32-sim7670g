@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <SPIFFS.h>
 #include <initializer_list>
+#include <type_traits>
 #include <esp_partition.h>
 
 #include "sms_filter.h"
@@ -16,10 +17,6 @@ static const char* CONFIG_TMP_PATH = "/config.tmp";
 static const char* CONFIG_BACKUP_PATH = "/config.bak";
 static const char* CONFIG_CORRUPT_PATH = "/config.corrupt";
 
-static bool configSectionExists(JsonVariantConst section) {
-  return !section.isNull();
-}
-
 template <typename T>
 static bool configFieldsHaveType(JsonVariantConst section, std::initializer_list<const char*> keys) {
   for (const char* key : keys) {
@@ -28,19 +25,13 @@ static bool configFieldsHaveType(JsonVariantConst section, std::initializer_list
   return true;
 }
 
-static bool readConfigDocument(const char* path, DynamicJsonDocument& doc) {
-  File file = SPIFFS.open(path, "r");
-  if (!file) return false;
-
-  doc.clear();
-  DeserializationError error = deserializeJson(doc, file);
-  file.close();
-  if (error || doc.overflowed() || !doc.is<JsonObject>()) return false;
+static bool validConfigDocument(const DynamicJsonDocument& doc) {
+  if (!doc.is<JsonObjectConst>()) return false;
   const char* sections[] = {"time", "wifi", "bark", "serverChan", "telegram", "dingtalk", "feishu",
                             "custom", "battery", "sleep", "led", "network", "smsFilter", "reporting",
                             "debug", "watchdog", "webAuth", "tls"};
   for (const char* section : sections) {
-    if (doc.containsKey(section) && !doc[section].is<JsonObject>()) return false;
+    if (doc.containsKey(section) && !doc[section].is<JsonObjectConst>()) return false;
   }
   const bool typesValid = configFieldsHaveType<const char*>(doc.as<JsonVariantConst>(), {"lang"}) &&
       configFieldsHaveType<int>(doc["time"], {"timezoneOffsetMinutes"}) &&
@@ -84,17 +75,27 @@ static bool readConfigDocument(const char* path, DynamicJsonDocument& doc) {
   return tlsHandshakeFitsWatchdog(handshakeSeconds, watchdogSeconds);
 }
 
-template <typename T>
-static void assignIfPresent(JsonVariantConst section, const char* key, T& target) {
-  if (!configSectionExists(section)) return;
-  JsonVariantConst value = section[key];
-  if (!value.isNull()) {
-    target = value.as<T>();
+enum class ConfigRead { Valid, Missing, Invalid, Unavailable };
+
+static ConfigRead readConfigDocument(const char* path, DynamicJsonDocument& doc) {
+  bool exists;
+  size_t size;
+  if (!probeSpiffsFile(path, exists, size)) return ConfigRead::Unavailable;
+  if (!exists) return ConfigRead::Missing;
+  File file = SPIFFS.open(path, "r");
+  if (!file || file.size() != size || !doc.capacity()) return ConfigRead::Unavailable;
+  CheckedJsonReader reader{file, size};
+  DeserializationError error = deserializeJson(doc, reader);
+  if (reader.failed || error == DeserializationError::NoMemory || doc.overflowed()) return ConfigRead::Unavailable;
+  if (error || !validConfigDocument(doc)) return ConfigRead::Invalid;
+  for (int c; (c = reader.read()) >= 0;) {
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return ConfigRead::Invalid;
   }
+  return reader.failed ? ConfigRead::Unavailable : ConfigRead::Valid;
 }
 
 template <typename TDoc>
-static void populateConfigDocument(TDoc& doc, bool includeSecrets, bool includeWebAuthPassword) {
+static void populateConfigDocument(TDoc& doc, const Config& config, bool includeSecrets, bool includeWebAuthPassword) {
   doc["lang"] = config.lang;
 
   JsonObject timeConfig = doc["time"].template to<JsonObject>();
@@ -224,7 +225,7 @@ static int clampIntValue(int value, int minValue, int maxValue) {
   return value;
 }
 
-static void normalizeConfigValues() {
+static void normalizeConfigValues(Config& config) {
   config.time.timezoneOffsetMinutes = clampIntValue(config.time.timezoneOffsetMinutes, -720, 840);
 
   config.battery.lowThreshold = clampIntValue(config.battery.lowThreshold, 5, 50);
@@ -275,7 +276,6 @@ bool initConfig() {
     Serial.println("[SETUP] Credential storage unavailable; network setup is locked.");
     return false;
   }
-  setDefaultConfig();
   Serial.println("初始化SPIFFS...");
   if (!spiffsInitialized) {
     if (!SPIFFS.begin(false)) {
@@ -290,59 +290,61 @@ bool initConfig() {
     spiffsInitialized = true;
   }
 
-  loadConfig();
+  if (!loadConfig()) {
+    Serial.println("配置未能安全加载或恢复；请备份存储、检查后重启。网络服务未启动");
+    return false;
+  }
   printBootstrapAccess();
   return true;
 }
 
-void loadConfig() {
-  setDefaultConfig();
-
-  if (!spiffsInitialized) {
-    Serial.println("SPIFFS未初始化，无法加载配置");
-    smsFilter.loadFromConfigStrings(config.smsFilter.whitelist, config.smsFilter.blockedKeywords);
-    return;
-  }
-
+bool loadConfig() {
+  if (!spiffsInitialized) return false;
   DynamicJsonDocument doc(16384);
-  bool loaded = readConfigDocument(CONFIG_PATH, doc);
+  ConfigRead primary = readConfigDocument(CONFIG_PATH, doc);
+  if (primary == ConfigRead::Unavailable) return false;
+  bool loaded = primary == ConfigRead::Valid;
+  bool found = primary != ConfigRead::Missing;
   if (!loaded) {
-    const char* recoveryPath = nullptr;
-    if (readConfigDocument(CONFIG_BACKUP_PATH, doc)) {
-      recoveryPath = CONFIG_BACKUP_PATH;
-    } else if (readConfigDocument(CONFIG_TMP_PATH, doc)) {
-      recoveryPath = CONFIG_TMP_PATH;
-    }
-
-    if (recoveryPath) {
-      if (SPIFFS.exists(CONFIG_PATH)) {
-        SPIFFS.remove(CONFIG_CORRUPT_PATH);
-        if (!SPIFFS.rename(CONFIG_PATH, CONFIG_CORRUPT_PATH)) {
-          Serial.println("无法保留损坏的配置文件");
-        }
+    for (const char* path : {CONFIG_BACKUP_PATH, CONFIG_TMP_PATH, CONFIG_CORRUPT_PATH}) {
+      ConfigRead state = readConfigDocument(path, doc);
+      if (state == ConfigRead::Unavailable) return false;
+      if (state == ConfigRead::Missing) continue;
+      found = true;
+      if (state != ConfigRead::Valid) continue;
+      if (primary == ConfigRead::Invalid) {
+        bool quarantined;
+        size_t ignored;
+        if (!probeSpiffsFile(CONFIG_CORRUPT_PATH, quarantined, ignored)) return false;
+        if (quarantined) {
+          if (!SPIFFS.remove(CONFIG_PATH)) return false;
+        } else if (!SPIFFS.rename(CONFIG_PATH, CONFIG_CORRUPT_PATH)) return false;
       }
-      if (!SPIFFS.exists(CONFIG_PATH) && SPIFFS.rename(recoveryPath, CONFIG_PATH)) {
-        Serial.println("已从事务文件恢复配置");
-      } else if (SPIFFS.exists(CONFIG_PATH)) {
-        Serial.println("配置已从事务文件加载，等待下次恢复");
-      }
+      if (!SPIFFS.rename(path, CONFIG_PATH)) return false;
       loaded = true;
+      break;
     }
-  } else {
-    SPIFFS.remove(CONFIG_TMP_PATH);
-    SPIFFS.remove(CONFIG_BACKUP_PATH);
   }
-
+  if (found && !loaded) return false;
+  setDefaultConfig();
   if (!loaded) {
-    Serial.println("配置文件不存在或损坏，使用默认配置");
-    if (SPIFFS.exists(CONFIG_PATH)) {
-      SPIFFS.remove(CONFIG_CORRUPT_PATH);
-      SPIFFS.rename(CONFIG_PATH, CONFIG_CORRUPT_PATH);
-    }
-    saveConfig();
+    if (!saveConfig()) return false;
     smsFilter.loadFromConfigStrings(config.smsFilter.whitelist, config.smsFilter.blockedKeywords);
-    return;
+    return true;
   }
+  bool fieldsLoaded = true;
+  auto assignIfPresent = [&](JsonVariantConst section, const char* key, auto& target) {
+    JsonVariantConst value = section[key];
+    if (value.isNull() || !fieldsLoaded) return;
+    using T = std::decay_t<decltype(target)>;
+    if constexpr (std::is_same_v<T, String>) {
+      JsonString text = value.as<JsonString>();
+      target = text.c_str();
+      // An Arduino String allocation can fail after ArduinoJson itself succeeded.
+      // In particular, never migrate an unreadable saved password as an empty one.
+      fieldsLoaded = target.length() == text.size();
+    } else target = value.as<T>();
+  };
 
   assignIfPresent(doc.as<JsonVariantConst>(), "lang", config.lang);
 
@@ -446,26 +448,34 @@ void loadConfig() {
   assignIfPresent(webAuth, "username", config.webAuth.username);
   assignIfPresent(webAuth, "password", config.webAuth.password);
 
-  normalizeConfigValues();
+  if (!fieldsLoaded) return false;
+  normalizeConfigValues(config);
 
   if (needsBootstrapWebAuth(config.webAuth.password) || config.webAuth.username.isEmpty()) {
     if (needsBootstrapWebAuth(config.webAuth.password)) config.webAuth.password = getBootstrapWebPassword();
     if (config.webAuth.username.isEmpty()) config.webAuth.username = "admin";
     config.webAuth.enabled = true;
-    if (!saveConfig()) Serial.println("[SETUP] Credential migration not persisted; retry on reboot.");
+    if (!saveConfig()) return false;
   }
 
+  SPIFFS.remove(CONFIG_TMP_PATH);
+  SPIFFS.remove(CONFIG_BACKUP_PATH);
   Serial.println("配置加载完成");
   smsFilter.loadFromConfigStrings(config.smsFilter.whitelist, config.smsFilter.blockedKeywords);
+  return true;
 }
 
 bool saveConfig() {
+  return saveConfig(config);
+}
+
+bool saveConfig(Config& config) {
   if (!spiffsInitialized) {
     Serial.println("SPIFFS未初始化，无法保存配置");
     return false;
   }
 
-  normalizeConfigValues();
+  normalizeConfigValues(config);
 
   if (!tlsHandshakeFitsWatchdog(config.tls.handshakeTimeoutSeconds, config.watchdog.timeout)) {
     Serial.println("TLS握手超时无效或看门狗余量不足，无法保存配置");
@@ -473,7 +483,7 @@ bool saveConfig() {
   }
 
   DynamicJsonDocument doc(16384);
-  populateConfigDocument(doc, true, true);
+  populateConfigDocument(doc, config, true, true);
   if (doc.overflowed()) {
     Serial.println("配置数据过大，无法保存");
     return false;
@@ -489,13 +499,18 @@ bool saveConfig() {
   VerifiedFileWriter writer(file);
   size_t bytesWritten = serializeJson(doc, writer);
   bool verified = writer.finish(CONFIG_TMP_PATH);
-  if (!verified || bytesWritten != measureJson(doc) || !readConfigDocument(CONFIG_TMP_PATH, doc)) {
+  if (!verified || bytesWritten != measureJson(doc) || readConfigDocument(CONFIG_TMP_PATH, doc) != ConfigRead::Valid) {
     SPIFFS.remove(CONFIG_TMP_PATH);
     Serial.println("配置写入或回读验证失败");
     return false;
   }
 
-  bool hadExisting = SPIFFS.exists(CONFIG_PATH);
+  bool hadExisting;
+  size_t ignored;
+  if (!probeSpiffsFile(CONFIG_PATH, hadExisting, ignored)) {
+    SPIFFS.remove(CONFIG_TMP_PATH);
+    return false;
+  }
   if (hadExisting) SPIFFS.remove(CONFIG_BACKUP_PATH);
   if (hadExisting && !SPIFFS.rename(CONFIG_PATH, CONFIG_BACKUP_PATH)) {
     SPIFFS.remove(CONFIG_TMP_PATH);
@@ -519,7 +534,7 @@ bool saveConfig() {
 
 String exportConfigAsJson(bool includeSecrets, bool includeWebAuthPassword) {
   DynamicJsonDocument doc(16384);
-  populateConfigDocument(doc, includeSecrets, includeWebAuthPassword);
+  populateConfigDocument(doc, config, includeSecrets, includeWebAuthPassword);
   String json;
   serializeJson(doc, json);
   return json;

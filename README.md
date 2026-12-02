@@ -2,7 +2,7 @@
 
 English | [中文](README.zh.md)
 
-> Important hardware note: this firmware uses the V1 pin mapping by default. If your ESP32-S3-SIM7670G-4G module was purchased or received in 2026 or later, check whether it is a V2 board before flashing. For V2 hardware, update the affected pins first, especially the MAX17048 I2C pins, using [Hardware V2 Pin Notes](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md).
+> Important hardware note: this firmware uses the V1 pin mapping by default. If your ESP32-S3-SIM7670G-4G module was purchased or received in 2026 or later, check whether it is a V2 board before flashing. Leave V1 unchanged. For V2, verify the MAX17048 bus and modem reset/power pins together against the exact board schematic; see [Hardware V2 Pin Notes](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md).
 
 Firmware for the Waveshare ESP32-S3-SIM7670G-4G module. It receives SMS through the SIM7670G modem, stores recent messages locally, and forwards them through WiFi-based notification channels from a built-in web console.
 
@@ -33,7 +33,7 @@ Firmware for the Waveshare ESP32-S3-SIM7670G-4G module. It receives SMS through 
 - LTE antenna, recommended for reliable reception
 - 18650 battery, optional
 
-Important: Waveshare notes that modules received after 2026-01-01 should use the V2 examples. V2 boards change some peripheral pin assignments, especially the MAX17048 I2C pins used for battery monitoring. Check [Hardware V2 Pin Notes](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md) before building for newer modules.
+Important: Waveshare notes that modules received after 2026-01-01 should use the V2 examples. The examples illustrate possible differences; the actual revision determines the fuel gauge and modem control pins. Check [Hardware V2 Pin Notes](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md) before building for newer modules.
 
 ## Build And Flash
 
@@ -60,7 +60,7 @@ V1 and V2 require different PSRAM settings; OPI is not a universal setting. The 
 - **Project-specific partition requirement:** the V1 FATFS partition above is a general reference, not a compatible layout for this project's SPIFFS storage implementation. When flashing this firmware, **select `Custom` for both V1 and V2** and use the sketch's [partitions.csv](sms_forwarder_esp32s3_sim7670g/partitions.csv), with **3 MiB** per application slot. Still select QSPI PSRAM for V1 and OPI PSRAM for V2.
 - See [Hardware V2 Pin Notes](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md) for revision identification and pin differences, and the [Waveshare FAQ](https://docs.waveshare.net/ESP32-S3-SIM7670G-4G/FAQ/) for the manufacturer's configuration reference.
 - `USB CDC On Boot: Disabled` disables native USB CDC, so the firmware's `Serial` console uses UART0. For logs or Web password recovery, connect the USB-to-UART interface wired to UART0 at `115200` baud. To use the ESP32-S3 native USB CDC console instead, select `Enabled`, rebuild and flash, then connect the corresponding native USB interface.
-- For modules received after 2026-01-01, use the manufacturer's V2 examples to check the hardware. Before flashing this project, also update the affected pins using [Hardware V2 Pin Notes](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md); these menu settings do not automatically select V1/V2 pins.
+- For modules received after 2026-01-01, use the manufacturer's V2 examples to check the hardware. Before flashing this project, verify the revision-specific map rather than copying example values from [Hardware V2 Pin Notes](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md); these menu settings do not automatically select V1/V2 pins.
 
 ## First Boot
 
@@ -82,6 +82,7 @@ If you forget a custom Web password, send `RESET WEB AUTH` followed by a newline
 - SMS: message list, manual forwarding, deletion, sending, and statistics.
 - Logs: view, page through or clear recent entries. A failed page leaves the entries on screen; select **View All** again to retry.
 - Debug: AT command testing, WiFi/network diagnostics, LED tests, and manual time sync. Sync runs in the background and reports whether NTP or the modem supplied the time.
+- **Debug → Check SD card**: insert a microSD (TF) card and wait for the result before removing it. The on-demand V1 check mounts the card in the background, reads **whole-card capacity** (not free space), then unmounts. It does not write files, format cards, or probe at boot. A mount failure does not prove a bad card; compare with a known-good FAT32 card. SMS history and configuration stay on internal flash and do not require a card.
 
 ## Notes
 

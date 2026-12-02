@@ -62,7 +62,8 @@ int main() {
   RetryManager manager;
   smsStorage.records = {{1, "sender", "one", SMSStatus::RETRYING, 3, ""},
                         {2, "sender", "two", SMSStatus::PENDING_FORWARD, 0, ""},
-                        {3, "sender", "three", SMSStatus::RETRY_SCHEDULED, 2, ""}};
+                        {3, "sender", "three", SMSStatus::RETRY_SCHEDULED, 2, ""},
+                        {4, "sender", "old unconfirmed history", "received", 0, ""}};
   manager.restoreRetriesFromStorage();
   manager.restoreRetriesFromStorage();
   assert(manager.getRetryCount() == 2);

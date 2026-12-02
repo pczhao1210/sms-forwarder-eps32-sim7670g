@@ -135,7 +135,8 @@ extern Config config;
 
 bool initConfig();
 bool saveConfig();
-void loadConfig();
+bool saveConfig(Config& candidate);
+bool loadConfig();
 void setDefaultConfig();
 String exportConfigAsJson(bool includeSecrets = false, bool includeWebAuthPassword = false);
 

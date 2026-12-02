@@ -18,6 +18,53 @@ const config = {
   webAuth: { enabled: true, username: 'admin', hasPassword: true },
 };
 
+async function checkSdCardUi(page) {
+  let submissions = 0, polls = 0, hold;
+  const firstPost = new Promise(resolve => { hold = resolve; });
+  let result = { status: 'ok', capacityBytes: 64 * 2 ** 30 };
+  await page.route(/\/api\/debug\/sd(?:\?|$)/, async route => {
+    if (route.request().method() === 'POST') {
+      ++submissions;
+      await firstPost;
+      return route.fulfill({ status: 202, json: { id: submissions, complete: false } });
+    }
+    assert.equal(new URL(route.request().url()).searchParams.get('id'), String(submissions));
+    ++polls;
+    return route.fulfill({ json: polls === 1 ? { id: submissions, complete: false }
+      : { id: submissions, complete: true, ...result } });
+  });
+  await page.locator('[data-page="debug"]').click();
+  const button = page.locator('#sdCheckBtn'), feedback = page.locator('#sdCheckResult');
+  assert.match(await feedback.innerText(), /Insert a card/);
+  assert.equal(submissions, 0); // Opening Debug must not touch the card.
+  const started = page.waitForRequest(r => r.url().endsWith('/api/debug/sd'));
+  await button.click(); await started;
+  assert.equal(await button.isDisabled(), true);
+  assert.match(await feedback.innerText(), /Do not remove/);
+  await page.evaluate(() => checkSdCard()); // no duplicate request in the same tab
+  hold();
+  await page.waitForFunction(() => !document.getElementById('sdCheckBtn').disabled);
+  assert.equal(submissions, 1); assert.equal(polls, 2);
+  assert.match(await feedback.innerText(), /unmounted successfully.*64\.00 GiB/);
+
+  await page.locator('#lang-zh').click();
+  assert.match(await feedback.innerText(), /已成功挂载并卸载.*64\.00 GiB/);
+  assert.equal(submissions, 1);
+  result = { status: 'mount_failed', driverError: 'ESP_ERR_TIMEOUT' };
+  await page.evaluate(() => checkSdCard());
+  assert.match(await feedback.innerText(), /无法挂载.*ESP_ERR_TIMEOUT/);
+  assert.doesNotMatch(await feedback.innerText(), /GiB|MiB/);
+  await page.locator('#lang-en').click();
+  assert.match(await feedback.innerText(), /Could not mount/);
+  result = { status: 'unmount_failed', driverError: 'ESP_FAIL' };
+  await page.evaluate(() => checkSdCard());
+  assert.match(await feedback.innerText(), /Power off.*ESP_FAIL/);
+  result = { id: 1, status: 'ok', capacityBytes: 123 }; // old result must not appear as success
+  await page.evaluate(() => checkSdCard());
+  assert.match(await feedback.innerText(), /Invalid response/);
+  assert.equal(await button.isDisabled(), false);
+}
+
 async function checkDebugAndLogs(page, dialogs) {
   let submissions = 0, polls = 0;
   await page.route(/\/api\/debug\/time\?/, async route => {
@@ -87,6 +134,32 @@ async function checkDebugAndLogs(page, dialogs) {
   assert.deepEqual(offsets, [0, 1, 1, 1, 1]);
   assert.match(await page.locator('#logsContainer').innerText(), /older entry[\s\S]+recent entry/);
   assert.equal(await page.locator('#logsLoadAllBtn').isDisabled(), true);
+}
+
+async function checkSmsActions(page, dialogs) {
+  let admission = 'deferred', status = 'retry_scheduled';
+  await page.route('**/api/sms', route => route.fulfill({ json: { stats: {}, messages: [] } }));
+  await page.route('**/api/sms/forward', route => route.fulfill({ status: 202, json: { id: 4, admission, delivered: false } }));
+  await page.route('**/api/sms/forward/status?*', route => {
+    assert.equal(new URL(route.request().url()).searchParams.get('id'), '4');
+    const complete = status === 'manual_forward_success';
+    return route.fulfill({ json: { id: 4, status, complete, delivered: complete } });
+  });
+  await page.route('**/api/sms/check', route => route.fulfill({ status: 409, json: { success: false, error: 'modem busy' } }));
+  await page.locator('[data-page="sms"]').click();
+  for (admission of ['queued', 'deferred']) {
+    await page.evaluate(() => forwardSMS(4));
+    assert.match(await page.locator('#smsForwardResult').innerText(), admission === 'queued' ? /#4 queued/ : /#4 scheduled for retry/);
+  }
+  await page.evaluate(() => checkForwardResult());
+  assert.match(await page.locator('#smsForwardResult').innerText(), /#4: Retry scheduled/);
+  status = 'manual_forward_success';
+  await page.evaluate(() => checkForwardResult());
+  assert.match(await page.locator('#smsForwardResult').innerText(), /#4: Manual forward ok/);
+  const alert = page.waitForEvent('dialog');
+  await page.locator('#sms [onclick="checkSMS()"]').click();
+  await alert;
+  assert.match(dialogs.at(-1), /modem busy/);
 }
 
 async function main() {
@@ -215,7 +288,9 @@ async function main() {
       }).map(element => element.id || element.textContent));
       assert.deepEqual(overflows, []);
       await page.locator('#notificationForm').screenshot({ path: path.join(artifacts, `notification-${viewport.width}.png`) });
+      await checkSdCardUi(page);
       await checkDebugAndLogs(page, dialogs);
+      await checkSmsActions(page, dialogs);
       assert.deepEqual(errors, []);
       await context.close();
     }

@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-> 重要硬件提示：本固件默认使用 V1 引脚定义。2026 年购买或收到的 ESP32-S3-SIM7670G-4G 模组，请在烧录前先检查是否为 V2 版本；如果是 V2 硬件，需要先按 [硬件 V2 引脚说明](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md) 替换受影响的引脚，尤其是 MAX17048 电池监控使用的 I2C 引脚。
+> 重要硬件提示：本固件默认使用 V1 引脚定义。2026 年购买或收到的 ESP32-S3-SIM7670G-4G 模组，请在烧录前先检查是否为 V2 版本；V1 不需修改。V2 请按实际板子的原理图一起核对电量计 I2C 和调制解调器复位、电源控制引脚，见 [硬件 V2 引脚说明](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md)。
 
 这是面向 Waveshare ESP32-S3-SIM7670G-4G 模组的固件。设备通过 SIM7670G 接收短信，将最近短信保存在本地，并通过内置 Web 控制台配置 WiFi 推送渠道进行转发。
 
@@ -33,7 +33,7 @@
 - LTE 天线，建议连接以获得更稳定的信号
 - 18650 电池，可选
 
-重要：Waveshare FAQ 提示，如为 2026 年元旦后收到的模块，请使用示例程序 V2。V2 硬件的部分外设引脚有变化，尤其是 MAX17048 电池监控使用的 I2C 引脚。为新模块编译前，请先查看 [硬件 V2 引脚说明](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md)。
+重要：Waveshare FAQ 提示，如为 2026 年元旦后收到的模块，请使用示例程序 V2。示例用于识别可能的差异，电量计和调制解调器控制引脚以该修订版的原理图为准。为新模块编译前，请先查看 [硬件 V2 引脚说明](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md)。
 
 ## 编译与烧录
 
@@ -60,7 +60,7 @@ V1 与 V2 使用不同的 PSRAM 配置，不能统一设置为 OPI。两版硬�
 - **本项目分区要求**：上表 V1 的 FATFS 分区是通用参考配置，不适用于本项目的 SPIFFS 存储实现。刷写本项目固件时，**V1 和 V2 均需选择 `Custom`**，使用工程自带的 [partitions.csv](sms_forwarder_esp32s3_sim7670g/partitions.csv)，每个应用槽为 **3 MiB**；PSRAM 仍按对应硬件选择 V1 的 QSPI 或 V2 的 OPI。
 - 硬件版本识别和引脚差异见 [硬件 V2 引脚说明](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md)，厂商配置参考见 [Waveshare FAQ](https://docs.waveshare.net/ESP32-S3-SIM7670G-4G/FAQ/)。
 - `USB CDC On Boot: Disabled` 关闭原生 USB CDC，固件的 `Serial` 控制台使用 UART0；查看日志或恢复 Web 密码时，应连接 UART0 对应的 USB 转串口接口，波特率为 `115200`。如果需要使用 ESP32-S3 原生 USB CDC 控制台，请改为 `Enabled` 后重新编译烧录，并连接对应的原生 USB 接口。
-- 2026 年元旦后收到的模块，按厂商说明使用 V2 示例核对硬件。刷写本项目时仍需先按 [硬件 V2 引脚说明](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md) 修改受影响的引脚；选择上述菜单项不会自动切换 V1/V2 引脚。
+- 2026 年元旦后收到的模块，按厂商说明使用 V2 示例核对硬件。刷写本项目时仍需先按 [硬件 V2 引脚说明](sms_forwarder_esp32s3_sim7670g/docs/hardware_v2_pin_changes.md) 核对实板引脚，而非照搬示例值；选择上述菜单项不会自动切换 V1/V2 引脚。
 
 ## 首次启动
 
@@ -82,6 +82,7 @@ V1 与 V2 使用不同的 PSRAM 配置，不能统一设置为 OPI。两版硬�
 - SMS：短信列表、手动转发、删除、发送和统计。
 - Logs：查看、翻页或清理日志。翻页失败时保留已加载的内容，可以再次点击“查看全部”重试。
 - Debug：AT 指令测试、WiFi/网络诊断、LED 测试和手动对时。对时在后台进行，完成后显示实际使用的来源（NTP 或 SIM 时间）。
+- **调试 → 检测 SD 卡**：插入 microSD（TF）卡后点击检测，等待结果再取卡。固件按 V1 接线在后台临时挂载，显示的是**整张卡的容量**，不是剩余空间；随后卸载。不写文件、不格式化，也不在启动时探测。无法挂载并不等于卡坏了，可以用一张已知正常的 FAT32 卡对照。短信历史和配置仍在板载 Flash，无需插卡。
 
 ## 使用说明
 

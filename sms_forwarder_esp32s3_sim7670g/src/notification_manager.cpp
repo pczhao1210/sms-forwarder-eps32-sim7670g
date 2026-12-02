@@ -531,41 +531,53 @@ bool NotificationManager::sendToCustom(const String& title, const String& conten
 
 bool NotificationManager::forwardSMS(const String& sender, const String& content, unsigned retryAttempt, int smsId, bool manual,
                                      NotificationKind kind, int32_t reportDate) {
+  return submitForward(sender, content, retryAttempt, smsId, manual, kind, reportDate) == ForwardAdmission::Queued;
+}
+
+ForwardAdmission NotificationManager::submitForward(const String& sender, const String& content, unsigned retryAttempt, int smsId, bool manual,
+                                                     NotificationKind kind, int32_t reportDate) {
   sleepManager.updateActivity();
-  if (smsId > 0 && isSMSActive(smsId)) return false;
+  if (smsId > 0 && isSMSActive(smsId)) return ForwardAdmission::Rejected;
+  if (manual) {
+    // A new manual attempt starts a new retry budget, including after a reboot.
+    if (!smsStorage.updateSMSStatus(smsId, SMSStatus::PENDING_FORWARD, getTimestampMsString(), "", 0))
+      return ForwardAdmission::StorageError;
+    retryManager.cancelRetry(smsId);
+  }
   if (smsId == 0 && kind == NotificationKind::Sms) kind = NotificationKind::System;
   if (kind != NotificationKind::Sms && kind != NotificationKind::System && kind != NotificationKind::Test &&
-      isSystemNotificationActive(kind, reportDate)) return true;
-  if (!ensureWorkerReady()) {
-    if (!retryAttempt && smsId > 0) retryManager.scheduleRetry(smsId, sender, content);
-    return false;
-  }
+      isSystemNotificationActive(kind, reportDate)) return ForwardAdmission::Queued;
+  const bool ready = ensureWorkerReady();
 
-  NotificationJob job;
-  job.sender = sender;
-  job.content = content;
-  job.title = i18nFormat("sms_forward_title", sender.c_str());
-  job.settings = std::make_shared<const NotificationSettings>(config);
-  job.retryAttempt = retryAttempt;
-  job.smsId = smsId;
-  job.manual = manual;
-  job.kind = kind;
-  job.reportDate = reportDate;
-  if (kind == NotificationKind::Test) job.testId = latestNotificationTest.id;
+  if (ready) {
+    NotificationJob job;
+    job.sender = sender;
+    job.content = content;
+    job.title = i18nFormat("sms_forward_title", sender.c_str());
+    job.settings = std::make_shared<const NotificationSettings>(config);
+    job.retryAttempt = retryAttempt;
+    job.smsId = smsId;
+    job.manual = manual;
+    job.kind = kind;
+    job.reportDate = reportDate;
+    if (kind == NotificationKind::Test) job.testId = latestNotificationTest.id;
 
-  if (enqueueNotificationJob(job)) {
-    setLedOverlay("working", 1500UL);
-    return true;
+    if (enqueueNotificationJob(job)) {
+      setLedOverlay("working", 1500UL);
+      return ForwardAdmission::Queued;
+    }
   }
 
   if (!retryAttempt && smsId > 0) {
-    smsStorage.updateSMSStatus(smsId, SMSStatus::RETRY_SCHEDULED, getTimestampMsString(), "queue_full", -1);
+    // If this second commit fails, the already durable pending_forward also restores on boot.
+    smsStorage.updateSMSStatus(smsId, SMSStatus::RETRY_SCHEDULED, getTimestampMsString(), ready ? "queue_full" : "worker_offline", -1);
     retryManager.scheduleRetry(smsId, sender, content);
+    return ForwardAdmission::Deferred;
   } else if (!retryAttempt) {
     LOGW("PUSH", "notify_queue_full_drop");
   }
 
-  return false;
+  return ForwardAdmission::Rejected;
 }
 
 static const char* notificationProviderName(NotificationProvider provider) {

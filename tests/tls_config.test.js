@@ -44,13 +44,12 @@ Config config;
 Config persisted;
 int saves = 0, watchdogUpdates = 0, sleepUpdates = 0;
 bool failSave = false, pendingWork = false;
-bool saveConfig() {
+bool saveConfig(Config& candidate) {
   ++saves;
   if (failSave) return false;
-  persisted = config;
+  persisted = candidate;
   return true;
 }
-void loadConfig() { config = persisted; }
 struct { bool hasPendingWork() { return pendingWork; } } notificationManager;
 struct { void configure(bool, int, int) { ++sleepUpdates; } } sleepManager;
 struct {
@@ -59,7 +58,7 @@ struct {
 } watchdogManager;
 
 ${extractFunction(source, 'static String jsonError(')}
-${extractFunction(source, 'static bool saveConfigOrSendError()')}
+${extractFunction(source, 'static bool saveConfigOrSendError(')}
 ${extractFunction(source, 'static void sendRangeError(')}
 ${extractFunction(source, 'static bool parseBoundedIntArg(')}
 ${extractFunction(source, 'static void sendAllowedValueError(const char* field) {')}

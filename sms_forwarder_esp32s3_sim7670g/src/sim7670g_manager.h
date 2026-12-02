@@ -2,6 +2,7 @@
 #define SIM7670G_MANAGER_H
 
 #include <HardwareSerial.h>
+#include "sms_inbox.h"
 
 // SIM7670G控制引脚 (根据实际GPIO连接)
 #define SIM7670G_PWR_PIN    16  // PWR_KEY电源控制
@@ -28,7 +29,7 @@
 #define SDMMC_CLK           5   // 时钟线
 #define SDMMC_CMD           4   // 命令线
 #define SDMMC_DATA          6   // 数据线
-#define SD_CD_PIN           46  // 卡检测引脚
+#define SD_CD_PIN           46  // V1: 卡的 CD/DAT3（非卡座插入开关）
 
 extern HardwareSerial sim7670g;
 
@@ -65,8 +66,6 @@ void sendNetworkConfig();
 bool isPdpConfigurationReady();
 bool isModemAvailableForMaintenance();
 void testNetworkConnectivity();
-void readSMSByIndex(int index);
-void queueSMSDelete(int index);
 bool sendSMS(const String& phoneNumber, const String& message);
 ModemAsyncSubmitStatus queueAsyncATCommand(const String& command, uint32_t& jobIdOut);
 ModemAsyncSubmitStatus queueAsyncSMS(const String& phoneNumber, const String& message, uint32_t& jobIdOut);
@@ -75,18 +74,8 @@ bool getAsyncSMSJobResult(uint32_t jobId, ModemAsyncJobResult& resultOut);
 bool hasActiveModemAsyncJob();
 bool isModemAsyncJobRunning();
 void processModemAsyncJobs();
-void checkSMSNotificationConfig();
-void checkAllSMS();
-void requestSMSFullScan();
-
-// 短信处理函数声明（在sms_handler.cpp中实现）
-void handleRawSMSData(const String& rawData, int smsIndex);
-void finishMultipartScan();
-void deleteSMS(int index);
 void handleCMTSMS(const String& cmtData);
 void handleCMTPDU(const String& pduHex);
-void storePendingCMTSMS(const String& pduHex);
-void processPendingCMTSMS();
 void cleanupLongSMSBuffers();
 
 // 导出SimState

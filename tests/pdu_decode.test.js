@@ -241,23 +241,34 @@ function buildConcatUdh(refNum, totalParts, currentPart, use16Bit = false) {
   return `050003${hexByte(refNum)}${hexByte(totalParts)}${hexByte(currentPart)}`;
 }
 
+function alphabetForDcs(dcs) {
+  if (dcs < 0x80) {
+    if (dcs & 0x20) return 'compressed';
+    if ((dcs & 0x0c) === 8) return 'ucs2';
+    if ((dcs & 0x0c) === 4) return '8bit';
+  } else if ((dcs >> 4) === 0xe) return 'ucs2';
+  else if ((dcs >> 4) === 0xf && (dcs & 4)) return '8bit';
+  return 'gsm7';
+}
+
 function buildSmsDeliverPdu({ sender, dcs, text = '', userDataHex = '', udhHex = '' }) {
   const address = encodeSemiOctetNumber(sender);
   const firstOctet = udhHex ? 0x44 : 0x04;
   let payloadHex = '';
   let udl = 0;
 
-  if (dcs === 0x00) {
+  const alphabet = alphabetForDcs(dcs);
+  if (alphabet === 'gsm7') {
     const udhBytes = udhHex.length / 2;
     const fillBits = udhBytes > 0 ? (7 - ((udhBytes * 8) % 7)) % 7 : 0;
     const encoded = encode7bitWithOffset(text, fillBits);
     payloadHex = `${udhHex}${encoded.hex}`;
     const udhSeptets = udhBytes > 0 ? Math.ceil((udhBytes * 8) / 7) : 0;
     udl = encoded.septetCount + udhSeptets;
-  } else if (dcs === 0x08) {
+  } else if (alphabet === 'ucs2') {
     payloadHex = `${udhHex}${userDataHex || encodeUCS2BE(text)}`;
     udl = payloadHex.length / 2;
-  } else if (dcs === 0x04) {
+  } else if (alphabet === '8bit') {
     payloadHex = `${udhHex}${userDataHex}`;
     udl = payloadHex.length / 2;
   } else {
@@ -327,7 +338,9 @@ function parsePdu(pduData) {
   if (idx >= bytes.length) return info;
 
   const udl = bytes[idx++];
-  const is7bit = (info.dcs & 0x0C) === 0x00;
+  const alphabet = alphabetForDcs(info.dcs);
+  if (alphabet === 'compressed') return info;
+  const is7bit = alphabet === 'gsm7';
   const udBytes = is7bit ? Math.ceil((udl * 7) / 8) : udl;
   if (idx + udBytes > bytes.length) return info;
 
@@ -372,8 +385,9 @@ function parsePdu(pduData) {
 function extractContentFromPdu(pduData) {
   const info = parsePdu(pduData);
   if (!info.userDataHex) return '';
-  if ((info.dcs & 0x0C) === 0x08) return decodeUCS2BE(info.userDataHex);
-  if ((info.dcs & 0x0C) === 0x04) return decode8Bit(info.userDataHex);
+  const alphabet = alphabetForDcs(info.dcs);
+  if (alphabet === 'ucs2') return decodeUCS2BE(info.userDataHex);
+  if (alphabet === '8bit') return decode8Bit(info.userDataHex);
   return decode7bitWithOffset(info.userDataHex, info.septetCount, info.skipBits);
 }
 
@@ -651,6 +665,12 @@ tests.push(() => {
   const assembled = assembleConcatPdus([pdus[3], pdus[1], pdus[0], pdus[2]]);
   assert(assembled.length === 1, `4-part emoji mixed assemble count failed: ${assembled.length}`);
   assert(assembled[0] === text, '4-part emoji mixed concat content failed');
+});
+
+tests.push(() => {
+  for (const [dcs, text] of [[0xd0, 'café été à'], [0xd8, 'café été à'], [0xe0, '留言'], [0xe8, '留言']]) {
+    assert(extractContentFromPdu(buildSmsDeliverPdu({ sender: '+12345', dcs, text })) === text);
+  }
 });
 
 console.log(`Running ${tests.length} PDU decode tests...`);

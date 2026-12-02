@@ -579,6 +579,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     <button class="btn btn-success" onclick="checkSMS()" data-i18n="sms_manual_check_btn">手动查询短信</button>
                     <button class="btn btn-danger" onclick="clearAllSMS()" data-i18n="sms_clear_btn">清空短信</button>
                 </div>
+                <p id="smsForwardResult" role="status" aria-live="polite"></p>
                 <div id="smsContainer" data-i18n="sms_loading">加载中...</div>
             </div>
         </div>
@@ -640,6 +641,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             
 
             
+            <div class="card">
+                <h2 data-i18n="sd_check_title">SD 卡</h2>
+                <button class="btn" id="sdCheckBtn" onclick="checkSdCard()" data-i18n="sd_check_btn">检测 SD 卡</button>
+                <p id="sdCheckResult" role="status"><span id="sdCheckStatus" data-i18n="sd_check_idle">插卡后点击检测。只检查挂载和容量，不写文件、不格式化。</span><span id="sdCheckDetail"></span></p>
+            </div>
+
             <div class="card">
                 <h2 data-i18n="at_test_title">AT指令测试</h2>
                 <div class="form-group">
@@ -837,6 +844,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 diag_wifi_btn: '诊断WiFi',
                 diag_net_btn: '网络诊断',
                 system_check_btn: '系统检查',
+                sd_check_title: 'SD 卡',
+                sd_check_btn: '检测 SD 卡',
+                sd_check_idle: '插卡后点击检测。只检查挂载和容量，不写文件、不格式化。',
+                sd_check_running: '正在检测，请勿拔卡…',
+                sd_check_ok: '已成功挂载并卸载。卡片总容量：',
+                sd_check_no_size: '已成功挂载并卸载，但未能读取卡片容量。',
+                sd_check_mount_failed: '无法挂载。请检查卡是否插好，或用一张已知正常的 FAT32 卡重试。',
+                sd_check_unmount_failed: '卡已挂载，但未能确认卸载。请先关机再拔卡。',
+                sd_check_timeout: '等待结果超时，无法确认检测已结束。请勿直接拔卡。',
+                sd_check_request_failed: '未能取得检测结果：',
                 time_sync_btn: '手动对时',
                 led_test_hw_btn: 'LED硬件测试',
                 led_test_states_btn: 'LED状态测试',
@@ -870,6 +887,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 status_active: '生效中',
                 status_available: '可用',
                 status_unavailable: '不可用',
+                sms_indications_unconfirmed: '接收通知未确认',
                 data_status_disabled: '禁用',
                 data_status_roaming_disabled: '漫游禁用',
                 status_connected: '已连接',
@@ -939,7 +957,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 sms_stats_filtered: '过滤',
                 sms_stats_stored: '存储',
                 sms_sender_label: '发送方',
-                sms_status_received: '已接收',
+                sms_status_received: '历史记录（未确认转发）',
                 sms_status_invalid: '内容无效',
                 sms_status_filtered: '已过滤',
                 sms_status_pending_forward: '待转发',
@@ -969,7 +987,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 sms_check_started: '短信查询已启动，请稍后刷新短信列表或查看日志',
                 sms_check_fail: '查询失败: {0}',
                 sms_forward_confirm: '确定要转发这条短信吗？',
-                sms_forward_success_msg: '短信转发成功',
+                sms_forward_queued: '短信 #{0} 已入队，尚未确认送达。',
+                sms_forward_deferred: '短信 #{0} 已安排自动重试，尚未确认送达。',
+                sms_forward_result: '短信 #{0}：{1}',
+                sms_forward_lookup_fail: '无法查询短信 #{0} 的送达状态：{1}',
                 sms_forward_fail_msg: '转发失败: {0}',
                 sms_delete_confirm: '确定要删除这条短信吗？',
                 sms_delete_success_msg: '短信已删除',
@@ -1176,6 +1197,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 diag_wifi_btn: 'Diagnose WiFi',
                 diag_net_btn: 'Diagnose Network',
                 system_check_btn: 'System Check',
+                sd_check_title: 'SD Card',
+                sd_check_btn: 'Check SD card',
+                sd_check_idle: 'Insert a card, then check it. Only mounting and capacity are tested; no files are written and the card is never formatted.',
+                sd_check_running: 'Checking. Do not remove the card…',
+                sd_check_ok: 'Mounted and unmounted successfully. Card capacity:',
+                sd_check_no_size: 'Mounted and unmounted successfully, but the card capacity was unavailable.',
+                sd_check_mount_failed: 'Could not mount. Check that the card is seated, or try a known-good FAT32 card.',
+                sd_check_unmount_failed: 'Mounted, but unmount was not confirmed. Power off before removing the card.',
+                sd_check_timeout: 'Timed out waiting for the result. The check may still be running; do not remove the card.',
+                sd_check_request_failed: 'Could not get the check result:',
                 time_sync_btn: 'Sync Time',
                 led_test_hw_btn: 'LED Hardware Test',
                 led_test_states_btn: 'LED State Test',
@@ -1209,6 +1240,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 status_active: 'Active',
                 status_available: 'Available',
                 status_unavailable: 'Unavailable',
+                sms_indications_unconfirmed: 'Receive notifications unconfirmed',
                 data_status_disabled: 'Disabled',
                 data_status_roaming_disabled: 'Disabled (roaming)',
                 status_connected: 'Connected',
@@ -1278,7 +1310,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 sms_stats_filtered: 'Filtered',
                 sms_stats_stored: 'Stored',
                 sms_sender_label: 'Sender',
-                sms_status_received: 'Received',
+                sms_status_received: 'History (delivery unconfirmed)',
                 sms_status_invalid: 'Invalid',
                 sms_status_filtered: 'Filtered',
                 sms_status_pending_forward: 'Pending forward',
@@ -1308,7 +1340,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 sms_check_started: 'SMS query started. Refresh later or check logs.',
                 sms_check_fail: 'Query failed: {0}',
                 sms_forward_confirm: 'Forward this SMS?',
-                sms_forward_success_msg: 'SMS forwarded',
+                sms_forward_queued: 'SMS #{0} queued; delivery not yet confirmed.',
+                sms_forward_deferred: 'SMS #{0} scheduled for retry; delivery not yet confirmed.',
+                sms_forward_result: 'SMS #{0}: {1}',
+                sms_forward_lookup_fail: 'Cannot check delivery of SMS #{0}: {1}',
                 sms_forward_fail_msg: 'Forward failed: {0}',
                 sms_delete_confirm: 'Delete this SMS?',
                 sms_delete_success_msg: 'SMS deleted',
@@ -1638,12 +1673,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 case 'forward_success':
                 case 'manual_forward_success':
                     return '#28a745';
+                case 'received':
                 case 'filtered':
                     return '#6c757d';
                 case 'retry_scheduled':
                 case 'retrying':
                 case 'pending_forward':
-                case 'received':
                     return '#fd7e14';
                 case 'invalid':
                 case 'forward_failed':
@@ -1756,7 +1791,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     const smsAvailable = (data.smsAvailable !== undefined)
                         ? data.smsAvailable
                         : (data.network === 'Connected');
-                    document.getElementById('smsStatus').textContent = smsAvailable ? t('status_available') : t('status_unavailable');
+                    document.getElementById('smsStatus').textContent = data.smsReceptionConfirmed === false && data.network === 'Connected'
+                        ? t('sms_indications_unconfirmed') : t(smsAvailable ? 'status_available' : 'status_unavailable');
 
                     const dataPolicy = (data.dataPolicy !== undefined) ? data.dataPolicy : 1;
                     const dataAttached = data.dataAttached || false;
@@ -2176,6 +2212,49 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             return data;
         }
 
+        function showSdCheck(key, detail = '') {
+            const status = document.getElementById('sdCheckStatus');
+            status.dataset.i18n = key;
+            status.textContent = t(key);
+            document.getElementById('sdCheckDetail').textContent = detail ? ' ' + detail : '';
+        }
+
+        async function checkSdCard() {
+            const button = document.getElementById('sdCheckBtn');
+            if (button.disabled) return;
+            button.disabled = true;
+            showSdCheck('sd_check_running');
+            const controller = new AbortController();
+            const signal = controller.signal;
+            const timeout = setTimeout(() => controller.abort(), 30000);
+            try {
+                const job = await fetchDebugJson('/api/debug/sd', { method: 'POST', signal });
+                if (!Number.isSafeInteger(job.id) || job.id <= 0 || job.complete !== false) throw new Error(t('invalid_response'));
+                let result;
+                do {
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    result = await fetchDebugJson('/api/debug/sd?id=' + job.id, { signal });
+                    if (result.id !== job.id || typeof result.complete !== 'boolean') throw new Error(t('invalid_response'));
+                } while (!result.complete);
+
+                if (result.status === 'ok') {
+                    const bytes = result.capacityBytes;
+                    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error(t('invalid_response'));
+                    if (bytes === 0) showSdCheck('sd_check_no_size');
+                    else if (bytes >= 2 ** 30) showSdCheck('sd_check_ok', (bytes / 2 ** 30).toFixed(2) + ' GiB');
+                    else showSdCheck('sd_check_ok', (bytes / 2 ** 20).toFixed(2) + ' MiB');
+                } else if (result.status === 'mount_failed' || result.status === 'unmount_failed') {
+                    showSdCheck('sd_check_' + result.status, result.driverError);
+                } else throw new Error(t('invalid_response'));
+            } catch (err) {
+                if (signal.aborted) showSdCheck('sd_check_timeout');
+                else showSdCheck('sd_check_request_failed', err.message);
+            } finally {
+                clearTimeout(timeout);
+                button.disabled = false;
+            }
+        }
+
         async function syncTimeNow() {
             const button = document.getElementById('timeSyncBtn');
             if (button.disabled) return;
@@ -2462,24 +2541,44 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 .catch(err => alert(tFmt('sms_check_fail', err)));
         }
         
-        function forwardSMS(id) {
-            if (confirm(t('sms_forward_confirm'))) {
-                fetch('/api/sms/forward', {
+        let trackedForwardId = 0;
+        let checkingForward = false;
+        async function checkForwardResult() {
+            const id = trackedForwardId;
+            if (!id || checkingForward) return;
+            checkingForward = true;
+            const result = document.getElementById('smsForwardResult');
+            try {
+                const response = await fetch('/api/sms/forward/status?id=' + encodeURIComponent(id));
+                const data = await response.json();
+                if (id !== trackedForwardId) return;
+                if (!response.ok || data.id !== id || !data.status) {
+                    if (response.status === 404) trackedForwardId = 0;
+                    throw new Error(data.error || t('invalid_response'));
+                }
+                result.textContent = tFmt('sms_forward_result', id, mapSmsStatus(data.status));
+                if (data.complete) { trackedForwardId = 0; refreshSMS(); }
+            } catch (err) {
+                if (!trackedForwardId || trackedForwardId === id) result.textContent = tFmt('sms_forward_lookup_fail', id, err.message);
+            } finally { checkingForward = false; }
+        }
+
+        async function forwardSMS(id) {
+            if (!confirm(t('sms_forward_confirm'))) return;
+            try {
+                const response = await fetch('/api/sms/forward', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                     body: 'id=' + id
-                })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
-                        alert(t('sms_forward_success_msg'));
-                        refreshSMS(); // 刷新短信列表
-                    } else {
-                        alert(tFmt('sms_forward_fail_msg', data.error || t('value_unknown')));
-                    }
-                })
-                .catch(err => alert(tFmt('sms_forward_fail_msg', err)));
-            }
+                });
+                const data = await response.json();
+                if (response.status !== 202 || data.id !== id || !['queued','deferred'].includes(data.admission)) {
+                    throw new Error(data.error || t('invalid_response'));
+                }
+                trackedForwardId = id;
+                document.getElementById('smsForwardResult').textContent = tFmt('sms_forward_' + data.admission, id);
+                refreshSMS();
+            } catch (err) { alert(tFmt('sms_forward_fail_msg', err.message)); }
         }
 
         function deleteSMS(id) {
@@ -2507,6 +2606,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             if (!document.getElementById('dashboard').classList.contains('hidden')) {
                 loadDashboard();
             }
+            if (!document.hidden && !document.getElementById('sms').classList.contains('hidden')) checkForwardResult();
         }, 5000);
 
         window.addEventListener('hashchange', () => {

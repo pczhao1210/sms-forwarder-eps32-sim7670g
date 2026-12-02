@@ -2,6 +2,44 @@
 #define VERIFIED_FILE_H
 
 #include <SPIFFS.h>
+#include <errno.h>
+#include <sys/stat.h>
+
+// SPIFFS.exists() opens the file: a failed open is not proof of absence.
+inline bool probeSpiffsFile(const char* path, bool& exists, size_t& size) {
+  const char* mount = SPIFFS.mountpoint();
+  if (!mount) return false;
+  char fullPath[64];
+  int length = snprintf(fullPath, sizeof(fullPath), "%s%s", mount, path);
+  if (length < 0 || static_cast<size_t>(length) >= sizeof(fullPath)) return false;
+  struct stat st;
+  exists = stat(fullPath, &st) == 0;
+  size = exists ? st.st_size : 0;
+  return exists || errno == ENOENT;
+}
+
+// Distinguish an early read failure from the physical end of a malformed file.
+struct CheckedJsonReader {
+  File& file;
+  size_t remaining;
+  bool failed = false;
+
+  int read() {
+    if (!remaining) return -1;
+    int byte = file.read();
+    if (byte < 0) failed = true;
+    else --remaining;
+    return byte;
+  }
+
+  size_t readBytes(char* buffer, size_t length) {
+    if (length > remaining) length = remaining;
+    size_t count = file.read(reinterpret_cast<uint8_t*>(buffer), length);
+    remaining -= count;
+    if (count < length) failed = true;
+    return count;
+  }
+};
 
 class VerifiedFileWriter : public Print {
 public:
