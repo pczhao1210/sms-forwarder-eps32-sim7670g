@@ -8,6 +8,8 @@ struct SdCardCheck {
   SdCheckState state = SdCheckState::Checking;
   uint64_t capacityBytes = 0;
   const char* driverError = nullptr;
+  const char* stage = nullptr;
+  int fatResult = -1;  // FRESULT, not an esp_err_t
 };
 
 enum class SdCheckStart { Started, Busy, Unavailable, NeedsRestart };

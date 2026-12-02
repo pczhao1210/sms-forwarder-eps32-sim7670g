@@ -15,6 +15,8 @@ runCpp(String.raw`
 #include <climits>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <new>
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include "${path.join(root, 'input_validation.h')}"
@@ -23,35 +25,59 @@ ${pins}
 
 using esp_err_t = int;
 using gpio_num_t = int;
-enum { GPIO_NUM_NC=-1, ESP_OK, ESP_FAIL, ESP_TIMEOUT, INPUT, INPUT_PULLUP };
+enum { GPIO_NUM_NC=-1, ESP_OK, ESP_FAIL, ESP_TIMEOUT, ESP_ERR_NO_MEM, INPUT, INPUT_PULLUP };
 enum { SDMMC_HOST_FLAG_1BIT=1, SDMMC_HOST_FLAG_4BIT=2, SDMMC_HOST_FLAG_8BIT=4,
        SDMMC_HOST_FLAG_DDR=8, SDMMC_HOST_FLAG_DEINIT_ARG=16, SDMMC_FREQ_PROBING=400,
        SDMMC_SLOT_FLAG_INTERNAL_PULLUP=1 };
-struct sdmmc_host_t { int flags=31, max_freq_khz=20000; };
+struct sdmmc_host_t { int flags=31, max_freq_khz=20000, slot=1; };
 struct sdmmc_slot_config_t { int width=4, clk=14,cmd=15,d0=2,d1=4,d2=12,d3=13,d4=33,d5=34,d6=35,d7=36,cd=-1,wp=-1,flags=0; };
 #define SDMMC_HOST_DEFAULT() sdmmc_host_t{}
 #define SDMMC_SLOT_CONFIG_DEFAULT() sdmmc_slot_config_t{}
-struct esp_vfs_fat_sdmmc_mount_config_t { bool format_if_mount_failed; int max_files; };
-struct sdmmc_card_t { struct { int capacity=32*1024*1024, sector_size=512; } csd; } card;
-int mountError=ESP_OK, unmountError=ESP_OK, probes=0, releases=0, mode=INPUT;
-bool mounted=false;
-const char* esp_err_to_name(int code) { return code==ESP_TIMEOUT ? "ESP_ERR_TIMEOUT" : "ESP_FAIL"; }
+using BYTE = unsigned char;
+using TCHAR = char;
+enum FRESULT { FR_OK, FR_DISK_ERR, FR_INT_ERR, FR_NOT_READY, FR_NO_FILESYSTEM=13, FR_NOT_ENOUGH_CORE=17 };
+bool noVolumeMemory=false;
+struct FATFS {
+  static void* operator new(size_t n, const std::nothrow_t&) noexcept { return noVolumeMemory ? nullptr : ::operator new(n, std::nothrow); }
+  static void operator delete(void* p) { ::operator delete(p); }
+};
+struct sdmmc_card_t { struct { int capacity=0, sector_size=512; } csd; };
+int sectors=32*1024*1024, hostError=ESP_OK, slotError=ESP_OK, cardError=ESP_OK, driveError=ESP_OK, deinitError=ESP_OK;
+FRESULT mountError=FR_OK, unmountError=FR_OK;
+int probes=0, mounts=0, unmounts=0, mode=INPUT;
+bool host=false, disk=false;
+FATFS* linked=nullptr;
+const char* esp_err_to_name(int code) {
+  return code==ESP_TIMEOUT ? "ESP_ERR_TIMEOUT" : code==ESP_ERR_NO_MEM ? "ESP_ERR_NO_MEM" : "ESP_FAIL";
+}
+std::vector<std::string> logs;
+void logFailure(const char* stage, const char* name, int fr=-1) {
+  logs.push_back(std::string(stage) + ": " + name + (fr < 0 ? "" : " (" + std::to_string(fr) + ")"));
+}
+#define LOGW(tag,key,...) logFailure(__VA_ARGS__)
 void pinMode(int pin, int m) { assert(pin==46 && m!=mode); mode=m; }
-int esp_vfs_fat_sdmmc_mount(const char* path, sdmmc_host_t* h, sdmmc_slot_config_t* s,
-                            esp_vfs_fat_sdmmc_mount_config_t* c, sdmmc_card_t** out) {
-  ++probes; assert(!mounted && mode==INPUT_PULLUP && !strcmp(path,"/sdcheck"));
-  assert(!c->format_if_mount_failed && c->max_files==1);
-  assert(h->flags==(SDMMC_HOST_FLAG_DEINIT_ARG|SDMMC_HOST_FLAG_1BIT) && h->max_freq_khz==400);
+int sdmmc_host_init() { ++probes; assert(!host && !disk && !linked && mode==INPUT_PULLUP); host=!hostError; return hostError; }
+int sdmmc_host_init_slot(int slot, sdmmc_slot_config_t* s) {
+  assert(host && slot==1);
   assert(s->width==1 && s->clk==5 && s->cmd==4 && s->d0==6 && s->flags==SDMMC_SLOT_FLAG_INTERNAL_PULLUP);
   for (auto pin : {s->d1,s->d2,s->d3,s->d4,s->d5,s->d6,s->d7,s->cd,s->wp}) assert(pin==GPIO_NUM_NC);
-  if (mountError==ESP_OK) { *out=&card; mounted=true; }
-  return mountError;
+  return slotError;
 }
-int esp_vfs_fat_sdcard_unmount(const char* path, sdmmc_card_t* c) {
-  assert(mounted && c==&card && !strcmp(path,"/sdcheck")); ++releases;
-  if (!unmountError) mounted=false;
+int sdmmc_card_init(sdmmc_host_t* h, sdmmc_card_t* card) {
+  assert(host && !slotError && h->flags==(SDMMC_HOST_FLAG_DEINIT_ARG|SDMMC_HOST_FLAG_1BIT) && h->max_freq_khz==400);
+  card->csd.capacity=sectors; return cardError;
+}
+int ff_diskio_get_drive(BYTE* d) { assert(host && !cardError && !disk); *d=1; return driveError; }
+void ff_diskio_register_sdmmc(BYTE d, sdmmc_card_t* c) { assert(!disk && !driveError && c->csd.capacity==sectors && d==1); disk=true; }
+void ff_diskio_unregister(BYTE d) { assert(disk && !linked && d==1); disk=false; }
+FRESULT f_mount(FATFS* fs, const TCHAR* path, BYTE immediate) {
+  assert(disk && !strcmp(path,"1:"));
+  if (fs) { assert(!linked && immediate); ++mounts; linked=fs; return mountError; }
+  assert(linked && !immediate); ++unmounts;
+  if (!unmountError) linked=nullptr;
   return unmountError;
 }
+int sdmmc_host_deinit_slot(int slot) { assert(host && slot==1 && !linked && !disk); host=deinitError!=ESP_OK; return deinitError; }
 
 using portMUX_TYPE=int;
 #define portMUX_INITIALIZER_UNLOCKED 0
@@ -91,19 +117,38 @@ int main() {
   canStart=true; int id=start(); get(id); assert(server.code==200 && server.body["complete"]==false && !probes);
   handleStartSdCheck(); assert(server.code==409 && !probes);
   worker(nullptr); get(id); assert(server.body["status"]=="ok" && server.body["complete"]==true);
-  assert(server.body["capacityBytes"].as<uint64_t>()==(16ULL<<30) && !mounted && mode==INPUT && releases==1);
+  assert(server.body["capacityBytes"].as<uint64_t>()==(16ULL<<30) && !host && mode==INPUT && unmounts==1);
   canStart=false; handleStartSdCheck(); assert(server.code==503); get(id); assert(server.body["status"]=="ok");
   canStart=true;
-  for (int failure : {ESP_TIMEOUT,ESP_FAIL}) {  // Missing card and unreadable FAT: never guess which from a failed mount.
-    mountError=failure; int next=start(); get(id); assert(server.code==404); id=next;
-    worker(nullptr); get(id); assert(server.body["status"]=="mount_failed" && !server.body.containsKey("capacityBytes"));
-    assert(server.body["driverError"]==esp_err_to_name(failure) && !mounted && releases==1 && mode==INPUT);
+  auto failureCheck = [&](const char* stage, const char* error, int fr=-1) {
+    int next=start(); get(id); assert(server.code==404); id=next; worker(nullptr); get(id);
+    assert(server.body["status"]=="mount_failed" && !server.body.containsKey("capacityBytes"));
+    assert(server.body["stage"]==stage && server.body["driverError"]==error && server.body["fatResult"].as<int>()==(fr<0 ? 0 : fr));
+    assert(server.body.containsKey("fatResult")== (fr>=0));
+    assert(logs.back()==std::string(stage)+": "+error+(fr<0 ? "" : " ("+std::to_string(fr)+")"));
+    assert(!host && !disk && !linked && mode==INPUT);
+  };
+  hostError=ESP_FAIL; failureCheck("host_init","ESP_FAIL"); hostError=ESP_OK;
+  slotError=ESP_FAIL; failureCheck("slot_init","ESP_FAIL"); slotError=ESP_OK;
+  for (int failure : {ESP_TIMEOUT,ESP_FAIL}) {
+    cardError=failure; failureCheck("card_init",esp_err_to_name(failure));
   }
-  mountError=ESP_OK; card.csd.capacity=2048; id=start(); worker(nullptr); get(id);
-  assert(server.body["status"]=="ok" && server.body["capacityBytes"]==(1<<20) && releases==2);
-  unmountError=ESP_FAIL; id=start(); worker(nullptr); get(id);
-  assert(server.body["status"]=="unmount_failed" && !server.body.containsKey("capacityBytes") && releases==3);
-  handleStartSdCheck(); assert(server.code==503 && !worker && probes==5 && mode==INPUT);
+  cardError=ESP_OK; driveError=ESP_ERR_NO_MEM; failureCheck("fat_setup","ESP_ERR_NO_MEM"); driveError=ESP_OK;
+  noVolumeMemory=true; failureCheck("fat_setup","ESP_ERR_NO_MEM"); noVolumeMemory=false;
+  assert(mounts==1 && unmounts==1);
+  mountError=FR_NO_FILESYSTEM; failureCheck("fat_mount","FR_NO_FILESYSTEM",13);
+  mountError=FR_DISK_ERR; failureCheck("fat_mount","FR_DISK_ERR",1);
+  mountError=FR_OK; sectors=2048; id=start(); worker(nullptr); get(id);
+  assert(server.body["status"]=="ok" && server.body["capacityBytes"]==(1<<20) && !server.body.containsKey("stage"));
+  // Unknown release state freezes further requests, even if the mount itself failed.
+  deinitError=ESP_FAIL; id=start(); worker(nullptr); get(id);
+  assert(server.body["status"]=="unmount_failed" && server.body["stage"]=="host_deinit" && host && !disk);
+  handleStartSdCheck(); assert(server.code==503 && !worker);
+  latest={}; host=false; deinitError=ESP_OK; // simulated reboot
+  mountError=FR_NO_FILESYSTEM; unmountError=FR_INT_ERR; id=start(); worker(nullptr); get(id);
+  assert(server.body["status"]=="unmount_failed" && server.body["stage"]=="fat_unmount" && server.body["fatResult"]==2);
+  assert(!server.body.containsKey("capacityBytes") && linked && disk && host && unmounts==mounts);
+  handleStartSdCheck(); assert(server.code==503 && !worker && mode==INPUT);
   std::cout << "Read-only V1 SD diagnostics, task admission, cleanup, API and card replacement passed.\n";
 }
 `, ['-DARDUINOJSON_HEADER="' + process.env.ARDUINOJSON_HEADER + '"']);

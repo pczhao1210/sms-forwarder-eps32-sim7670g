@@ -49,15 +49,19 @@ const char* initCmds[] = {"AT+CMGF=0", "AT+CNMI=2,1,0,0,0"};
 const int INIT_CMD_COUNT = 2, MAX_SMS_BUFFER_SIZE = 10240;
 bool waitingForResponse = false, manualATInProgress = false, smsSending = false, simResetRequested = false;
 bool modemAsyncWorkerActive = false, pdpApnConfigured = false, pdpAuthConfigured = false;
+enum {MODEM_ASYNC_JOB_NONE, MODEM_ASYNC_JOB_AT};
+int modemAsyncWorkerJobType = MODEM_ASYNC_JOB_NONE;
 String rxBuffer;
 bool rxLineComplete = false;
 void changeState(int state) { simState = state; }
 void initSIM7670G() { rxLineComplete = false; rxBuffer = ""; sim7670g.input.clear(); resetSmsInbox(); simState = SIM_STATE_WAIT_BOOT; }
 void sendNetworkConfig() { simState = SIM_STATE_READY; }
 void resetNetworkConfigQueue() {}
-String currentNetworkConfigCommand() { return ""; }
-bool sendNextNetworkConfigCommand() { return false; }
-bool resendCurrentNetworkConfigCommand() { return false; }
+String netCmd;
+int nextNet=0, retriedNet=0;
+String currentNetworkConfigCommand() { return netCmd; }
+bool sendNextNetworkConfigCommand() { ++nextNet; return false; }
+bool resendCurrentNetworkConfigCommand() { ++retriedNet; return true; }
 bool isModemAvailableForMaintenance();
 const String pdu = "000005912143F50000000000000000000AE3B0B9002AD00BA03F";
 constexpr SmsBank sm = SmsBank::SM, me = SmsBank::ME;
@@ -102,6 +106,14 @@ void bootScan() {
   assert(!smsInboxBusy());
 }
 int main() {
+  simState=SIM_STATE_CONFIG_APN; netCmd="AT+CNMP=2"; waitingForResponse=true;
+  processLine("ERROR");
+  assert(nextNet==1 && !retriedNet && simState==SIM_STATE_READY && !cmdRetryCount);
+  simState=SIM_STATE_CONFIG_APN; netCmd="AT+CGAUTH=1,0"; waitingForResponse=true;
+  processLine("+CME ERROR: Last PDN disconnection not allowed"); // not a CGACT write: do not swallow
+  assert(nextNet==1 && retriedNet==1 && !pdpAuthConfigured && simState==SIM_STATE_CONFIG_APN);
+  processLine("OK"); // the fake retry did not issue an actual write and must not set the flag
+  assert(!pdpAuthConfigured); simState=SIM_STATE_READY; cmdRetryCount=0;
   for (bool* owner : {&waitingForResponse, &manualATInProgress, &smsSending, &simResetRequested, &modemAsyncWorkerActive}) {
     *owner = true;
     assert(!isModemAvailableForMaintenance() && !checkAllSMS());

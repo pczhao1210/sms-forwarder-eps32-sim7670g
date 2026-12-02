@@ -861,7 +861,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 sd_check_ok: '已成功挂载并卸载。卡片总容量：',
                 sd_check_no_size: '已成功挂载并卸载，但未能读取卡片容量。',
                 sd_check_mount_failed: '无法挂载。请检查卡是否插好，或用一张已知正常的 FAT32 卡重试。',
-                sd_check_unmount_failed: '卡已挂载，但未能确认卸载。请先关机再拔卡。',
+                sd_check_card_init: 'SD 卡没有完成通信初始化。请重新插紧卡，或换一张在电脑上可读的卡对比；还没检查到文件系统。',
+                sd_check_no_filesystem: '已识别到卡，但未找到可读的 FAT 分区。请在电脑上检查分区和文件系统，先备份，不要直接格式化。',
+                sd_check_fat_mount: '已识别到卡，但读取或挂载卷失败。请在电脑上确认能读出文件，再换一张正常卡对比。',
+                sd_check_setup: '设备未能准备好 SD 接口或挂载资源；这不是卡格式的检测结果。',
+                sd_check_unmount_failed: '未能确认 SD 资源已释放。请先关机再拔卡。',
                 sd_check_timeout: '等待结果超时，无法确认检测已结束。请勿直接拔卡。',
                 sd_check_request_failed: '未能取得检测结果：',
                 time_sync_btn: '手动对时',
@@ -1217,7 +1221,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 sd_check_ok: 'Mounted and unmounted successfully. Card capacity:',
                 sd_check_no_size: 'Mounted and unmounted successfully, but the card capacity was unavailable.',
                 sd_check_mount_failed: 'Could not mount. Check that the card is seated, or try a known-good FAT32 card.',
-                sd_check_unmount_failed: 'Mounted, but unmount was not confirmed. Power off before removing the card.',
+                sd_check_card_init: 'Card communication did not initialize. Reseat the card or try a card readable on a computer. The filesystem has not been checked.',
+                sd_check_no_filesystem: 'Card identified, but no readable FAT volume was found. Check the partition and filesystem on a computer. Back up before formatting.',
+                sd_check_fat_mount: 'Card identified, but the volume could not be read or mounted. Check it on a computer and compare with a known-good card.',
+                sd_check_setup: 'The device could not prepare the SD interface or filesystem resources. This does not identify a card format problem.',
+                sd_check_unmount_failed: 'SD resources may still be in use. Power off before removing the card.',
                 sd_check_timeout: 'Timed out waiting for the result. The check may still be running; do not remove the card.',
                 sd_check_request_failed: 'Could not get the check result:',
                 time_sync_btn: 'Sync Time',
@@ -2254,7 +2262,15 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     else if (bytes >= 2 ** 30) showSdCheck('sd_check_ok', (bytes / 2 ** 30).toFixed(2) + ' GiB');
                     else showSdCheck('sd_check_ok', (bytes / 2 ** 20).toFixed(2) + ' MiB');
                 } else if (result.status === 'mount_failed' || result.status === 'unmount_failed') {
-                    showSdCheck('sd_check_' + result.status, result.driverError);
+                    let key = 'sd_check_' + result.status;
+                    if (result.status === 'mount_failed') {
+                        if (result.stage === 'card_init') key = 'sd_check_card_init';
+                        if (result.stage === 'fat_mount') key = result.driverError === 'FR_NO_FILESYSTEM' ? 'sd_check_no_filesystem' : 'sd_check_fat_mount';
+                        if (['host_init', 'slot_init', 'fat_setup'].includes(result.stage)) key = 'sd_check_setup';
+                    }
+                    let detail = [result.stage, result.driverError].filter(Boolean).join(': ');
+                    if (Number.isInteger(result.fatResult)) detail += ' (' + result.fatResult + ')';
+                    showSdCheck(key, detail);
                 } else throw new Error(t('invalid_response'));
             } catch (err) {
                 if (signal.aborted) showSdCheck('sd_check_timeout');

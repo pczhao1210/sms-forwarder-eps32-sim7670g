@@ -80,6 +80,16 @@ async function checkSdCardUi(page) {
   assert.doesNotMatch(await feedback.innerText(), /GiB|MiB/);
   await page.locator('#lang-en').click();
   assert.match(await feedback.innerText(), /Could not mount/);
+  result = { status: 'mount_failed', stage: 'fat_mount', driverError: 'FR_NO_FILESYSTEM', fatResult: 13 };
+  await page.evaluate(() => checkSdCard());
+  assert.match(await feedback.innerText(), /Card identified.*fat_mount: FR_NO_FILESYSTEM \(13\)/);
+  await page.locator('#lang-zh').click();
+  assert.match(await feedback.innerText(), /已识别到卡.*先备份.*FR_NO_FILESYSTEM/);
+  result = { status: 'mount_failed', stage: 'card_init', driverError: 'ESP_FAIL' };
+  await page.evaluate(() => checkSdCard());
+  assert.match(await feedback.innerText(), /还没检查到文件系统.*card_init: ESP_FAIL/);
+  assert.doesNotMatch(await feedback.innerText(), /FR_NO_FILESYSTEM|GiB/);
+  await page.locator('#lang-en').click();
   result = { status: 'unmount_failed', driverError: 'ESP_FAIL' };
   await page.evaluate(() => checkSdCard());
   assert.match(await feedback.innerText(), /Power off.*ESP_FAIL/);

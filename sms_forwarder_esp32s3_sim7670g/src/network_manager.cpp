@@ -15,7 +15,13 @@ unsigned long SMSNetworkManager::last_check_time = 0;
 ObservedDataState SMSNetworkManager::dataConnectionState = ObservedDataState::Unknown;
 // A confirmed detach can satisfy an OFF policy without a known CID 1 state.
 static ObservedDataState cachedCid1 = ObservedDataState::Unknown;
-bool SMSNetworkManager::data_suspended_for_roaming = false;
+// Only maintenance writes CGACT. A last-PDN refusal is not an OFF state.
+enum class LastPdn { None, AwaitingSnapshot, Backoff };
+static LastPdn lastPdn = LastPdn::None;
+constexpr uint32_t lastPdnRetryMs = 10 * 60 * 1000UL;
+static uint32_t lastPdnRefusedAt = 0;
+static bool policyCheckRequested = false;
+static bool registeredLastCheck = false;
 static unsigned long last_roaming_alert_ms = 0;
 static bool pending_roaming_alert = false;
 static unsigned long pending_roaming_since_ms = 0;
@@ -36,12 +42,25 @@ static bool deferIfModemBusy(const String& response) {
   return true;
 }
 
-static bool responseHasOk(const String& response) {
+static String terminalAtLine(const String& response) {
   String trimmed = response;
   trimmed.trim();
   String terminal = trimmed.substring(trimmed.lastIndexOf('\n') + 1);
   terminal.trim();
-  return classifyAtResult(terminal.c_str()) == AtResult::Ok;
+  return terminal;
+}
+
+static bool responseHasOk(const String& response) {
+  return classifyAtResult(terminalAtLine(response).c_str()) == AtResult::Ok;
+}
+
+static bool isLastPdnRefusal(const String& response) {
+  String line = terminalAtLine(response);
+  if (!line.startsWith("+CME ERROR:")) return false;
+  String reason = line.substring(sizeof("+CME ERROR:") - 1);
+  reason.trim();
+  return reason == "171" || reason == "520" || reason.equalsIgnoreCase("Last PDN disconnection not allowed") ||
+         reason.equalsIgnoreCase("Deactivate the last active CID");
 }
 
 static bool isCidActiveCounterError(const String& response) {
@@ -96,7 +115,8 @@ void SMSNetworkManager::initNetwork() {
   last_roaming_status = false;
   last_check_time = 0;
   dataConnectionState = cachedCid1 = ObservedDataState::Unknown;
-  data_suspended_for_roaming = false;
+  lastPdn = LastPdn::None;
+  policyCheckRequested = registeredLastCheck = false;
   last_roaming_alert_ms = 0;
   pending_roaming_alert = false;
   pending_roaming_since_ms = 0;
@@ -132,39 +152,31 @@ bool SMSNetworkManager::detectRoaming() {
   bool isRoaming = sysStatus.isRoaming;
   unsigned long now = millis();
 
-  // 未注册时不触发漫游变更，避免误报
-  if (!sysStatus.csRegistered && !sysStatus.epsRegistered) {
+  bool registered = simState == SIM_STATE_READY && (sysStatus.csRegistered || sysStatus.epsRegistered);
+  if (registered != registeredLastCheck) {
+    registeredLastCheck = registered;
+    dataConnectionState = cachedCid1 = ObservedDataState::Unknown;
+    lastPdn = LastPdn::None;
+    policyCheckRequested = true;
+  }
+  if (!registered) {
     return last_roaming_status;
   }
   
   // 只在漫游状态变化时处理
   if (isRoaming != last_roaming_status) {
     last_roaming_status = isRoaming;
+    policyCheckRequested = true;
+    lastPdn = LastPdn::None;
     
     if (isRoaming) {
       LOGW("NETWORK", "network_roaming_detected");
       
       pending_roaming_alert = config.network.roamingAlertEnabled;
       pending_roaming_since_ms = now;
-      
-      if (!activationAllowed(sysStatus) && !data_suspended_for_roaming && setDataConnection(false)) {
-        data_suspended_for_roaming = true;
-        LOGI("ROAM", "roam_data_disabled");
-      }
     } else {
       LOGI("NETWORK", "network_roaming_end");
       pending_roaming_alert = false;
-      if (data_suspended_for_roaming) {
-        if (activationAllowed(sysStatus)) {
-          bool restored = setDataConnection(true);
-          if (restored) {
-            LOGI("ROAM", "roam_data_restored");
-          }
-          data_suspended_for_roaming = !restored;
-        } else {
-          data_suspended_for_roaming = false;
-        }
-      }
     }
   }
 
@@ -221,6 +233,11 @@ bool SMSNetworkManager::setDataConnection(bool enable) {
     return false;
   }
   if (enable && !activationAllowed(systemStatus.getStatus())) return false;
+  if (enable) lastPdn = LastPdn::None;
+  if (lastPdn == LastPdn::Backoff) {
+    if (!millisElapsed(millis(), lastPdnRefusedAt, lastPdnRetryMs)) return false;
+    lastPdn = LastPdn::None;
+  }
   if (enable && !isPdpConfigurationReady()) {
     dataConnectionState = ObservedDataState::Unknown;
     logManager.addLog(LOG_WARN, "DATA", "PDP configuration not acknowledged; activation deferred");
@@ -235,8 +252,14 @@ bool SMSNetworkManager::setDataConnection(bool enable) {
   String cmdResult;
   String stateSnapshot;
   if (!enable) {
-    cmdResult = sendATCommand("AT+CGACT=0,1");
-    if (deferIfModemBusy(cmdResult)) return false;
+    if (lastPdn != LastPdn::AwaitingSnapshot) {
+      cmdResult = sendATCommand("AT+CGACT=0,1");
+      if (deferIfModemBusy(cmdResult)) return false;
+      if (isLastPdnRefusal(cmdResult)) {
+        lastPdn = LastPdn::AwaitingSnapshot;
+        lastPdnRefusedAt = millis();
+      }
+    }
   } else {
     cmdResult = sendATCommand("AT+CGATT=1");
     if (deferIfModemBusy(cmdResult)) return false;
@@ -257,6 +280,16 @@ bool SMSNetworkManager::setDataConnection(bool enable) {
 
     if (!enable) {
       success = dataTransitionConfirmed(false, attached, cid1Active);
+      if (lastPdn == LastPdn::AwaitingSnapshot) {
+        if (!success) {
+          lastPdn = LastPdn::Backoff;
+          dataConnectionState = dataTransitionConfirmed(true, attached, cid1Active) ?
+              ObservedDataState::On : ObservedDataState::Unknown;
+          LOGW("DATA", "data_last_pdn_retained");
+          return false;
+        }
+        lastPdn = LastPdn::None;
+      }
       if (!success && isCidActiveCounterError(cmdResult)) {
         LOGW("DATA", "data_disable_still_busy", stateSnapshot.c_str());
       }
@@ -298,13 +331,14 @@ void SMSNetworkManager::checkNetworkStatus() {
   uint32_t now = millis();
   if (networkMaintenanceDeferred) {
     if (!millisDeadlineReached(now, networkMaintenanceRetryAt)) return;
-  } else if (!millisElapsed(now, lastNetworkCheckMs, interval)) {
+  } else if (!policyCheckRequested && !millisElapsed(now, lastNetworkCheckMs, interval)) {
     return;
   }
   
   // 检查SIM模块状态
   if (simState != SIM_STATE_READY) {
     lastNetworkCheckMs = now;
+    policyCheckRequested = false;
     if (networkMaintenanceDeferred) networkMaintenanceRetryAt = millisDeadlineAfter(now, 1000UL);
     LOGD("NETWORK", "network_sim_not_ready", String(simState).c_str());
     return;
@@ -322,7 +356,9 @@ void SMSNetworkManager::checkNetworkStatus() {
     deferNetworkMaintenance();
     return;
   }
-  
+
+  detectRoaming();  // consume registration/roaming changes from this refresh before applying policy
+  policyCheckRequested = false;
   SystemStatus sysStatus = systemStatus.getStatus();
   bool shouldEnableData = activationAllowed(sysStatus);
   
@@ -348,6 +384,7 @@ void SMSNetworkManager::checkNetworkStatus() {
       setDataConnection(false);
     }
   } else {
+    lastPdn = LastPdn::None;  // policy now permits activation, even if CID 1 was already on
     if (dataConnectionState != ObservedDataState::On) {
       setDataConnection(true);
     } else {
@@ -365,9 +402,6 @@ void SMSNetworkManager::checkNetworkStatus() {
       }
     }
   }
-  
-  // 检查漫游状态
-  detectRoaming();
 }
 
 bool SMSNetworkManager::testConnectivity() {

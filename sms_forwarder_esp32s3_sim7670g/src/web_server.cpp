@@ -500,6 +500,8 @@ void handleGetSdCheck() {
   } else if (result.state != SdCheckState::Checking) {
     doc["status"] = result.state == SdCheckState::MountFailed ? "mount_failed" : "unmount_failed";
     doc["driverError"] = result.driverError;
+    doc["stage"] = result.stage;
+    if (result.fatResult >= 0) doc["fatResult"] = result.fatResult;
   }
   sendJsonDocument(200, doc);
 }

@@ -348,19 +348,6 @@ static void processLine(const String& line) {
   
   // 处理ERROR响应
   if (line == "ERROR" || line.startsWith("+CME ERROR") || line.startsWith("+CMS ERROR")) {
-    if (line.indexOf("Last PDN disconnection not allowed") >= 0 &&
-        config.network.dataPolicy == DATA_POLICY_ALWAYS_OFF) {
-      LOGW("NET_CFG", "net_cfg_ignore_cgact", line.c_str());
-      waitingForResponse = false;
-      cmdRetryCount = 0;
-      if (simState == SIM_STATE_CONFIG_APN) {
-        if (!sendNextNetworkConfigCommand()) {
-          changeState(SIM_STATE_READY);
-        }
-      }
-      return;
-    }
-
     waitingForResponse = false;
     if (simState != SIM_STATE_CONFIG_APN) {
       LOGW("AT_ERROR", "at_error", line.c_str());
@@ -382,7 +369,7 @@ static void processLine(const String& line) {
     } else if (simState == SIM_STATE_CONFIG_APN) {
       String command = currentNetworkConfigCommand();
       if (command.startsWith("AT+CNMP=")) {
-        LOGW("NET_CFG", "net_cfg_cmd_skip", redactPdpCredentials(command.c_str()).c_str(), line.c_str());
+        LOGW("NET_CFG", "net_cfg_cmd_radio_rejected", redactPdpCredentials(command.c_str()).c_str(), line.c_str());
         cmdRetryCount = 0;
         if (!sendNextNetworkConfigCommand()) {
           changeState(SIM_STATE_READY);
@@ -627,7 +614,7 @@ void simTask() {
   uint32_t debugNow = millis();
   if (millisElapsed(debugNow, lastDebugOutput, 10000UL)) { // 每10秒输出一次
     String stateNames[] = {"IDLE", "POWER_ON", "WAIT_BOOT", "WAIT_AT_OK", "INIT_CMDS", "CONFIG_APN", "READY"};
-    LOGI("SIM_STATUS", "sim_status",
+    LOGD("SIM_STATUS", "sim_status",
          stateNames[simState].c_str(),
          (simState == SIM_STATE_READY) ? i18nGet("bool_yes") : i18nGet("bool_no"));
     lastDebugOutput = debugNow;
@@ -656,7 +643,11 @@ String sendATCommand(const String& command) {
   handleUartRx();
   if (isModemBusyForStatus()) return "BUSY: modem busy";
   manualATInProgress = true;
-  LOGI("WEB_AT", "web_at_send", redactPdpCredentials(command.c_str()).c_str());
+  if (modemAsyncWorkerJobType == MODEM_ASYNC_JOB_AT) {
+    LOGI("WEB_AT", "web_at_send", redactPdpCredentials(command.c_str()).c_str());
+  } else {
+    LOGD("AT_TX", "web_at_send", redactPdpCredentials(command.c_str()).c_str());
+  }
   
   sim7670g.println(command);
   sim7670g.flush();

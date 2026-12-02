@@ -38,7 +38,6 @@ private:
   static bool last_roaming_status;
   static unsigned long last_check_time;
   static ObservedDataState dataConnectionState;
-  static bool data_suspended_for_roaming;
 };
 
 extern SMSNetworkManager networkManager;

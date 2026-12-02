@@ -12,7 +12,9 @@ const globals = source.slice(source.indexOf('bool SMSNetworkManager::last_roamin
 const signatures = [
   'static void deferNetworkMaintenance()',
   'static bool deferIfModemBusy(',
+  'static String terminalAtLine(',
   'static bool responseHasOk(',
+  'static bool isLastPdnRefusal(',
   'static bool isCidActiveCounterError(',
   'static bool queryDataStateSnapshot(',
   'static bool hasOperatorInfo(',
@@ -33,9 +35,9 @@ runCpp(`
 #include "${path.join(root, 'millis_utils.h')}"
 #include "${path.join(root, 'network_policy.h')}"
 #include "${path.join(root, 'at_response.h')}"
-std::vector<String> errors, info, debug;
+std::vector<String> errors, info, debug, warnings;
 #define LOGE(tag, key, ...) errors.push_back(key)
-#define LOGW(tag, key, ...) ((void)0)
+#define LOGW(tag, key, ...) warnings.push_back(key)
 #define LOGI(tag, key, ...) info.push_back(key)
 #define LOGD(tag, key, ...) debug.push_back(key)
 const int LOG_WARN = 1;
@@ -93,10 +95,12 @@ void reset() {
   config.network.autoDisableDataRoaming = true;
   config.network.allowSmsDataRoaming = false;
   systemStatus.status = {};
+  SMSNetworkManager::detectRoaming(); // most cases start on an already registered modem
   systemStatus.updates = 0;
   commands.clear();
   responses.clear();
   errors.clear();
+  warnings.clear();
   info.clear();
   debug.clear();
 }
@@ -232,6 +236,8 @@ int main() {
   SMSNetworkManager::dataConnectionState = State::On;
   busy = true;
   SMSNetworkManager::detectRoaming();
+  assert(commands.empty() && policyCheckRequested); // the observer never writes to the UART
+  SMSNetworkManager::checkNetworkStatus();
   assert(commands.empty() && networkMaintenanceDeferred && errors.empty());
   busy = false;
   responses = {"OK"};
@@ -243,6 +249,43 @@ int main() {
   responses = {"+CME ERROR: Last PDN disconnection not allowed", "+CGATT: 1\\r\\nOK", "+CGACT: 1,0\\r\\nOK"};
   assert(SMSNetworkManager::setDataConnection(false));
   assert(SMSNetworkManager::dataConnectionState != State::Unknown && errors.empty());
+
+  const String attached = "+CGATT: 1\\r\\nOK", active = "+CGACT: 1,1\\r\\nOK", inactive = "+CGACT: 1,0\\r\\nOK";
+  const String denied = "+CME ERROR: Last PDN disconnection not allowed";
+  assert(isLastPdnRefusal(denied) && isLastPdnRefusal("+CME ERROR: 171") && isLastPdnRefusal("+CME ERROR:520"));
+  assert(!isLastPdnRefusal("+CMS ERROR: 171") && !isLastPdnRefusal("+CME ERROR: 1710"));
+  assert(!isLastPdnRefusal(denied + "\\nERROR\\n") && !isLastPdnRefusal("+CME ERROR: something else"));
+  reset();
+  tick = UINT32_MAX-50000; registeredLastCheck = false; systemStatus.status.isRoaming = true;
+  auto loop = [] { SMSNetworkManager::detectRoaming(); SMSNetworkManager::checkNetworkStatus(); };
+  responses = {denied, attached, active}; loop(); loop();
+  assert((commands == std::vector<String>{"AT+CGACT=0,1","AT+CGATT?","AT+CGACT?"}));
+  assert(warnings==std::vector<String>({"network_roaming_detected","data_last_pdn_retained"}) && errors.empty());
+  assert(!SMSNetworkManager::activationAllowed(systemStatus.status) && SMSNetworkManager::cid1State()==State::On);
+  for (int i=1; i<20; ++i) { tick+=30000; loop(); }
+  assert(commands.size()==3 && warnings.size()==2); // no repeated commands or warnings across millis rollover
+  tick+=30000; responses={"OK"}; loop(); assert(commands.size()==4 && SMSNetworkManager::cid1State()==State::Off);
+
+  reset(); // BUSY during readback only defers the observation, not a second CGACT write.
+  responses={"+CME ERROR: 171", attached, "BUSY: modem busy"}; loop();
+  assert(networkMaintenanceDeferred && errors.empty() && warnings.empty());
+  tick+=1000; responses={attached, "ERROR"}; loop();
+  assert(commands.size()==5 && commands[3]=="AT+CGATT?" && SMSNetworkManager::cid1State()==State::Unknown);
+  assert(warnings==std::vector<String>{"data_last_pdn_retained"} && errors.empty());
+  config.network.dataPolicy=DATA_POLICY_ALWAYS_ON;
+  tick+=30000; responses={"OK", "OK"}; loop();
+  assert(commands.back()=="AT+CGACT=1,1" && SMSNetworkManager::cid1State()==State::On);
+  config.network.dataPolicy=DATA_POLICY_ALWAYS_OFF;
+  tick+=30000; responses={"+CME ERROR: 520", attached, active}; loop();
+  systemStatus.status.csRegistered=systemStatus.status.epsRegistered=false;
+  responses={"OK"}; loop(); // registration loss invalidates the session hold
+  systemStatus.status.csRegistered=true; responses={denied,attached,inactive}; loop();
+  assert(responses.empty() && SMSNetworkManager::cid1State()==State::Off && errors.empty());
+
+  reset(); systemStatus.status.isRoaming=true;
+  responses={"+CME ERROR: unrelated",attached,active}; loop(); loop();
+  assert(commands.size()==3 && errors==std::vector<String>{"data_switch_fail"});
+  tick+=30000; responses={"OK"}; loop(); assert(commands.size()==4); // no special backoff for ordinary failures
   reset();
   config.network.dataPolicy = DATA_POLICY_ALWAYS_ON;
   responses = {"OK", "ERROR", "+CGATT: 1\\r\\nOK", "+CGACT: 1,1\\r\\nERROR"};
